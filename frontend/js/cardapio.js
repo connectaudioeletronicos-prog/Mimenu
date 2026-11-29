@@ -426,7 +426,7 @@ function montarRodape(estabelecimento) {
 
   if (whatsapp) {
     icones += `
-      <a href="https://wa.me/${whatsapp}" target="_blank" class="rodape-icone" title="WhatsApp"
+      <a href="${linkWhatsapp(whatsapp)}" target="_blank" class="rodape-icone" title="WhatsApp"
          style="color:${cores.whatsapp};box-shadow:0 2px 8px rgba(0,0,0,0.2);">
         ${SVG.whatsapp}
         <span>WhatsApp</span>
@@ -928,6 +928,21 @@ async function finalizarPedido(evento) {
   }
 }
 
+// Monta o link do WhatsApp (wa.me) a partir do numero cadastrado pela loja.
+// O campo do painel guarda o numero como "(11) 98765-4321" (DDD + numero, SEM
+// o 55 do Brasil). O wa.me exige o codigo do pais: sem o 55, o WhatsApp le o
+// "11" inicial como se fosse o codigo dos EUA (+1) e o numero "vira" outro
+// (ex.: aparece com DDD 19 e diz que nao existe no WhatsApp). Por isso, se o
+// numero tem 10 ou 11 digitos (DDD + telefone), o 55 e acrescentado aqui.
+function normalizarNumeroWhatsapp(numero) {
+  let digitos = String(numero || '').replace(/\D/g, '').replace(/^0+/, '');
+  if (digitos.length === 10 || digitos.length === 11) digitos = '55' + digitos;
+  return digitos;
+}
+function linkWhatsapp(numero) {
+  return `https://wa.me/${normalizarNumeroWhatsapp(numero)}`;
+}
+
 function mostrarConfirmacao(resultado, formaPagamento) {
   document.getElementById('carrinho-etapa-checkout').classList.add('oculto');
   document.getElementById('carrinho-etapa-confirmacao').classList.remove('oculto');
@@ -958,7 +973,7 @@ function mostrarConfirmacao(resultado, formaPagamento) {
         <p style="margin-top:8px;color:var(--cor-texto-claro);">⏱️ ${textoTempo}</p>
         ${whatsapp ? `
           <a class="botao-primario" style="display:block;text-align:center;text-decoration:none;margin-top:14px;"
-             href="https://wa.me/${whatsapp.replace(/\D/g, '')}" target="_blank" rel="noopener">
+             href="${linkWhatsapp(whatsapp)}" target="_blank" rel="noopener">
             Falar no WhatsApp
           </a>` : ''}
       </div>
@@ -972,7 +987,7 @@ function mostrarConfirmacao(resultado, formaPagamento) {
         ${whatsapp ? `
           <p style="margin-top:8px;color:var(--cor-texto-claro);">Fale com a loja para combinar outra forma de pagamento.</p>
           <a class="botao-primario" style="display:block;text-align:center;text-decoration:none;margin-top:14px;"
-             href="https://wa.me/${whatsapp.replace(/\D/g, '')}" target="_blank" rel="noopener">
+             href="${linkWhatsapp(whatsapp)}" target="_blank" rel="noopener">
             Falar no WhatsApp
           </a>` : ''}
       </div>
@@ -988,7 +1003,7 @@ function mostrarConfirmacao(resultado, formaPagamento) {
         <p style="margin-top:8px;color:var(--cor-texto-claro);">⏱️ ${textoTempo}</p>
         ${whatsapp ? `
           <a class="botao-primario" style="display:block;text-align:center;text-decoration:none;margin-top:14px;"
-             href="https://wa.me/${whatsapp.replace(/\D/g, '')}" target="_blank" rel="noopener">
+             href="${linkWhatsapp(whatsapp)}" target="_blank" rel="noopener">
             Falar no WhatsApp
           </a>` : ''}
       </div>
