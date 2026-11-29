@@ -93,6 +93,17 @@ async function trocarSenha(req, res) {
   }
 }
 
+// Formata o telefone do cadastro no mesmo padrao do painel: "(11) 96694-0065".
+// Aceita com/sem mascara e com/sem o 55 na frente; se nao reconhecer o
+// formato, guarda o texto como veio (cortado em 20 caracteres, tamanho da coluna).
+function formatarTelefoneBrasil(valor) {
+  let d = String(valor || '').replace(/\D/g, '');
+  if ((d.length === 12 || d.length === 13) && d.startsWith('55')) d = d.slice(2);
+  if (d.length === 11) return `(${d.slice(0, 2)}) ${d.slice(2, 7)}-${d.slice(7)}`;
+  if (d.length === 10) return `(${d.slice(0, 2)}) ${d.slice(2, 6)}-${d.slice(6)}`;
+  return String(valor || '').trim().slice(0, 20);
+}
+
 async function cadastrar(req, res) {
   const arquivos = req.files || {};
   try {
@@ -222,8 +233,12 @@ async function cadastrar(req, res) {
 
     // Inserir novo estabelecimento
     const novoEstabelecimento = await query(
-      'INSERT INTO estabelecimentos (slug, nome, email, senha_hash, ativo) VALUES ($1, $2, $3, $4, $5) RETURNING id',
-      [slug, nome, email, senhaHash, true]
+      // O e-mail de login e o telefone do cadastro ja entram como contato da
+      // loja (e-mail de contato/suporte, telefone e WhatsApp) -- a pagina
+      // "Informacoes" do painel nasce preenchida e o lojista pode ajustar.
+      `INSERT INTO estabelecimentos (slug, nome, email, senha_hash, ativo, email_contato, telefone, whatsapp)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+      [slug, nome, email, senhaHash, true, email, formatarTelefoneBrasil(telefone), formatarTelefoneBrasil(telefone)]
     );
     const novoEstabelecimentoId = novoEstabelecimento.rows[0].id;
 
