@@ -11,7 +11,7 @@ const CAMPOS_EDITAVEIS = [
   'nome', 'cor_principal', 'cor_secundaria', 'cor_botoes', 'fonte', 'tema',
   'texto_apresentacao', 'whatsapp', 'telefone', 'endereco', 'instagram',
   'facebook', 'linkedin', 'email_contato', 'horario_funcionamento',
-  'mp_access_token', 'mp_public_key', 'tempo_preparo_min', 'cartao_online_presencial',
+  'mp_access_token', 'mp_public_key', 'tempo_preparo_min', 'cartao_online_presencial', 'endereco_visivel',
   'termos_uso', 'politica_privacidade', 'cookies'
 ];
 
@@ -24,7 +24,7 @@ async function buscarPorSlug(req, res) {
               cor_botoes, fonte, tema, texto_apresentacao, whatsapp, telefone,
               endereco, instagram, facebook, linkedin, email_contato,
               horario_funcionamento, mp_public_key, ativo, tempo_preparo_min,
-              termos_uso, politica_privacidade, cookies, reserva_mesa_ativa
+              termos_uso, politica_privacidade, cookies, reserva_mesa_ativa, endereco_visivel
        FROM estabelecimentos WHERE slug = $1`,
       [slug]
     );
@@ -37,6 +37,13 @@ async function buscarPorSlug(req, res) {
 
     if (!estabelecimento.ativo) {
       return res.status(403).json({ erro: 'Este cardapio esta temporariamente indisponivel.' });
+    }
+
+    // O endereco so vai pro cliente final se o lojista marcou "mostrar
+    // endereco" (loja fisica / retirada no local). Escondido aqui no servidor
+    // pra nao vazar pela API mesmo que o front nao exiba.
+    if (!estabelecimento.endereco_visivel) {
+      estabelecimento.endereco = null;
     }
 
     const categoriasResult = await query(
@@ -109,6 +116,26 @@ async function buscarPorSlug(req, res) {
   }
 }
 
+// Contato da loja (leve) -- usado pelo botao "Suporte" da area do cliente
+// (Meus dados / Meus pedidos / Minhas reservas). Nunca devolve o e-mail de
+// login do lojista, so o e-mail de contato publico.
+async function buscarContatoPublico(req, res) {
+  try {
+    const resultado = await query(
+      `SELECT nome, email_contato, telefone, whatsapp
+       FROM estabelecimentos WHERE slug = $1 AND ativo = true`,
+      [req.params.slug]
+    );
+    if (resultado.rows.length === 0) {
+      return res.status(404).json({ erro: 'Estabelecimento nao encontrado.' });
+    }
+    res.json(resultado.rows[0]);
+  } catch (error) {
+    console.error('Erro ao buscar contato do estabelecimento:', error);
+    res.status(500).json({ erro: 'Erro interno.' });
+  }
+}
+
 async function buscarMeuEstabelecimento(req, res) {
   try {
     const resultado = await query(
@@ -117,7 +144,7 @@ async function buscarMeuEstabelecimento(req, res) {
               endereco, instagram, facebook, linkedin, email_contato,
               horario_funcionamento, dominio_proprio,
               mp_public_key, plano, criado_em,
-              termos_uso, politica_privacidade, cookies, reserva_mesa_ativa,
+              termos_uso, politica_privacidade, cookies, reserva_mesa_ativa, endereco_visivel,
               estoque_modulo_ativo, estoque_senha_protegida, pagamento_senha_protegida
        FROM estabelecimentos WHERE id = $1`,
       [req.estabelecimentoId]
@@ -142,10 +169,26 @@ async function atualizarConfiguracoes(req, res) {
     const valores = [];
     let indice = 1;
 
+    // Telefone e e-mail de contato sao obrigatorios: aparecem pro cliente
+    // final e o e-mail e o destino do botao "Suporte" do app do cliente.
+    if (dados.email_contato !== undefined) {
+      const email = String(dados.email_contato || '').trim();
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ erro: 'Informe um e-mail de contato valido. Ele aparece para os clientes.' });
+      }
+    }
+    if (dados.telefone !== undefined && !String(dados.telefone || '').trim()) {
+      return res.status(400).json({ erro: 'O telefone e obrigatorio. Ele aparece para os clientes.' });
+    }
+    if (dados.endereco_visivel && dados.endereco !== undefined && !String(dados.endereco || '').trim()) {
+      return res.status(400).json({ erro: 'Preencha o endereco ou desmarque "Mostrar endereco para os clientes".' });
+    }
+
     for (const campo of CAMPOS_EDITAVEIS) {
       if (dados[campo] !== undefined) {
         campos.push(`${campo} = $${indice}`);
         let valor = dados[campo];
+        if (campo === 'endereco_visivel') valor = !!valor;
         if (campo === 'horario_funcionamento') valor = JSON.stringify(valor);
         // Access Token do Mercado Pago e sensivel (da acesso ao dinheiro da
         // loja) -- nunca fica em texto puro no banco. Ver utils/criptografia.js.
@@ -316,6 +359,7 @@ async function verificarSenhaDadosLegais(req, res) {
 module.exports = {
   buscarPorSlug,
   buscarMeuEstabelecimento,
+  buscarContatoPublico,
   atualizarConfiguracoes,
   uploadLogo,
   uploadLogoApps,
