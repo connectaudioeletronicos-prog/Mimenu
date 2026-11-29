@@ -65,10 +65,10 @@ function configurarNavegacaoConta(paginaAtual) {
     });
   }
 
-  const linkSuporte = document.getElementById('link-suporte');
-  if (linkSuporte) {
-    linkSuporte.setAttribute('href', 'mailto:suporte@palatos.com.br');
-  }
+  // "Suporte" = contato da PROPRIA loja onde o cliente esta (e-mail de
+  // contato que o lojista cadastrou; se nao tiver, cai pro WhatsApp dele).
+  // Nao existe mais um e-mail de suporte unico da plataforma.
+  configurarLinkSuporteDaLoja();
 
   document.querySelectorAll('[data-aba-cliente]').forEach(botao => {
     const destino = botao.dataset.abaCliente;
@@ -90,6 +90,40 @@ function configurarNavegacaoConta(paginaAtual) {
       sessionStorage.removeItem(CHAVE_CONTA_CLIENTE_CONTA);
       window.location.href = linkComSlug('index.html');
     });
+  }
+}
+
+async function configurarLinkSuporteDaLoja() {
+  const linkSuporte = document.getElementById('link-suporte');
+  if (!linkSuporte) return;
+
+  // Enquanto nao carrega (ou se nao der pra descobrir a loja), o link fica
+  // escondido em vez de apontar pra um e-mail que nao existe.
+  linkSuporte.style.display = 'none';
+  if (typeof SLUG_ESTABELECIMENTO === 'undefined' || !SLUG_ESTABELECIMENTO) return;
+
+  try {
+    const resposta = await fetch(`${API_BASE_URL}/publico/${encodeURIComponent(SLUG_ESTABELECIMENTO)}/contato`);
+    if (!resposta.ok) return;
+    const contato = await resposta.json();
+
+    const email = (contato.email_contato || '').trim();
+    const digitos = String(contato.whatsapp || contato.telefone || '').replace(/\D/g, '').replace(/^0+/, '');
+    if (email) {
+      const assunto = encodeURIComponent(`Suporte - ${contato.nome || 'Pedido'}`);
+      linkSuporte.setAttribute('href', `mailto:${email}?subject=${assunto}`);
+    } else if (digitos) {
+      // wa.me exige o codigo do pais (55) -- o numero do painel vem so com DDD.
+      const comPais = (digitos.length === 10 || digitos.length === 11) ? `55${digitos}` : digitos;
+      linkSuporte.setAttribute('href', `https://wa.me/${comPais}`);
+      linkSuporte.setAttribute('target', '_blank');
+      linkSuporte.setAttribute('rel', 'noopener');
+    } else {
+      return;
+    }
+    linkSuporte.style.display = '';
+  } catch (erro) {
+    // sem rede: o link continua escondido, o resto da pagina funciona normal
   }
 }
 
