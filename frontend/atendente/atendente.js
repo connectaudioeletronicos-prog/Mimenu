@@ -58,10 +58,10 @@ function construirArvoreHtml(rodadas) {
     <div class="rodada-arvore">
       <div class="rodada-arvore__cabecalho">
         <span>${formatarHora(r.criado_em)}${r.numero_pedido ? ` · Pedido #${r.numero_pedido}` : ''}</span>
-        <span>R$ ${formatarMoeda(r.subtotal)}</span>
+        <span>${formatarMoeda(r.subtotal)}</span>
       </div>
       ${(Array.isArray(r.itens) ? r.itens : []).map(item => `
-        <div class="rodada-arvore__item"><span>${item.quantidade}x ${escaparHtml(item.nome)}</span><span>R$ ${formatarMoeda(item.preco * item.quantidade)}</span></div>
+        <div class="rodada-arvore__item"><span>${item.quantidade}x ${escaparHtml(item.nome)}</span><span>${formatarMoeda(item.preco * item.quantidade)}</span></div>
       `).join('')}
       ${r.observacoes ? `<div class="rodada-arvore__obs">Obs: ${escaparHtml(r.observacoes)}</div>` : ''}
     </div>
@@ -75,7 +75,7 @@ function renderizarItensEnviados() {
     return;
   }
   secao.classList.remove('oculto');
-  document.getElementById('valor-ja-enviado').textContent = `R$ ${formatarMoeda(comandaAtual.subtotalEnviado)}`;
+  document.getElementById('valor-ja-enviado').textContent = `${formatarMoeda(comandaAtual.subtotalEnviado)}`;
   document.getElementById('arvore-itens-enviados').innerHTML = construirArvoreHtml(comandaAtual.rodadas);
 }
 
@@ -336,7 +336,7 @@ function renderizarProdutos() {
         <img class="produto-card__imagem" src="${p.foto_url || '../img/sem-foto.png'}" alt="">
         <div class="produto-card__corpo">
           <div class="produto-card__nome">${escaparHtml(p.nome)}</div>
-          <div class="produto-card__preco">R$ ${formatarMoeda(precoExibido)}</div>
+          <div class="produto-card__preco">${formatarMoeda(precoExibido)}</div>
         </div>
       </button>
     `;
@@ -401,7 +401,7 @@ function renderizarComanda() {
         <img class="item-comanda__imagem" src="${item.foto_url || '../img/sem-foto.png'}" alt="">
         <div class="item-comanda__info">
           <div class="item-comanda__nome">${escaparHtml(item.nome)}</div>
-          <div class="item-comanda__preco">R$ ${formatarMoeda(item.preco)}</div>
+          <div class="item-comanda__preco">${formatarMoeda(item.preco)}</div>
         </div>
         <div class="item-comanda__qtd">
           <button type="button" data-qtd-menos="${item.produto_id}">−</button>
@@ -417,7 +417,7 @@ function renderizarComanda() {
   }
 
   const subtotalRodada = calcularSubtotalRodada();
-  document.getElementById('comanda-subtotal').textContent = `R$ ${formatarMoeda(subtotalRodada)}`;
+  document.getElementById('comanda-subtotal').textContent = `${formatarMoeda(subtotalRodada)}`;
 
   const contagem = draftItens.reduce((s, i) => s + i.quantidade, 0);
   const ehDesktop = window.matchMedia('(min-width: 900px)').matches;
@@ -501,7 +501,7 @@ async function abrirModalMesa() {
     } else {
       container.innerHTML = abertas.map(c => `
         <div class="item-comanda-modal">
-          <span>${escaparHtml(c.mesa_cliente)} · aberta às ${formatarHora(c.aberta_em)} · R$ ${formatarMoeda(c.subtotal)}</span>
+          <span>${escaparHtml(c.mesa_cliente)} · aberta às ${formatarHora(c.aberta_em)} · ${formatarMoeda(c.subtotal)}</span>
           <button type="button" data-selecionar-comanda="${c.id}">Abrir</button>
         </div>
       `).join('');
@@ -529,7 +529,7 @@ function verificarMesaComandaDuplicada() {
   });
 
   if (alvo) {
-    aviso.innerHTML = `Essa mesa/comanda já está aberta (R$ ${formatarMoeda(alvo.subtotal)}). <button type="button" id="botao-ir-comanda-existente" style="text-decoration:underline;background:none;border:none;color:var(--at-verde);font-weight:700;cursor:pointer;padding:0;">Continuar nela</button> em vez de abrir outra.`;
+    aviso.innerHTML = `Essa mesa/comanda já está aberta (${formatarMoeda(alvo.subtotal)}). <button type="button" id="botao-ir-comanda-existente" style="text-decoration:underline;background:none;border:none;color:var(--at-verde);font-weight:700;cursor:pointer;padding:0;">Continuar nela</button> em vez de abrir outra.`;
     aviso.classList.remove('oculto');
     document.getElementById('botao-ir-comanda-existente').addEventListener('click', () => selecionarComanda(alvo.id, fecharModalMesa));
   } else {
@@ -725,7 +725,7 @@ document.getElementById('botao-cobrar-comanda').addEventListener('click', () => 
 function atualizarTotalPagamento() {
   const gorjeta = parseFloat(document.getElementById('input-gorjeta').value) || 0;
   const total = comandaAtual.subtotalEnviado + gorjeta;
-  document.getElementById('pagamento-total').textContent = `R$ ${formatarMoeda(total)}`;
+  document.getElementById('pagamento-total').textContent = `${formatarMoeda(total)}`;
 }
 document.getElementById('input-gorjeta').addEventListener('input', atualizarTotalPagamento);
 
@@ -1029,7 +1029,7 @@ async function renderizarMenuLateral(secao) {
       } else {
         container.innerHTML = abertas.map(c => `
           <div class="item-venda-resumo">
-            <span>${escaparHtml(c.mesa_cliente)} · aberta às ${formatarHora(c.aberta_em)} · R$ ${formatarMoeda(c.subtotal)}</span>
+            <span>${escaparHtml(c.mesa_cliente)} · aberta às ${formatarHora(c.aberta_em)} · ${formatarMoeda(c.subtotal)}</span>
             <button type="button" class="botao-mesa-cliente" data-abrir-comanda="${c.id}">Abrir</button>
           </div>
         `).join('');
@@ -1068,7 +1068,7 @@ async function carregarPaginaHistorico(container, acrescentar) {
     const listaHtml = fechadas.map(c => `
       <div class="item-venda-resumo">
         <span>${escaparHtml(c.mesa_cliente)}${c.numero_comanda ? ` <span class="ajuda">#${c.numero_comanda}</span>` : ''} · fechada às ${formatarHora(c.fechada_em)}${c.pago_no_caixa ? ' · <span style="color:var(--at-verde-forte);font-weight:700;">💳 pago no caixa</span>' : ''}</span>
-        <button type="button" class="botao-mesa-cliente" data-ver-historico="${c.id}">R$ ${formatarMoeda(c.total)}</button>
+        <button type="button" class="botao-mesa-cliente" data-ver-historico="${c.id}">${formatarMoeda(c.total)}</button>
       </div>
     `).join('');
     container.insertAdjacentHTML('beforeend', listaHtml);
@@ -1110,9 +1110,9 @@ async function abrirDetalheHistorico(comandaId) {
       <div class="historico-linha"><span>Aberta em</span><span>${formatarHora(comanda.aberta_em)}</span></div>
       <div class="historico-linha"><span>Fechada em</span><span>${formatarHora(comanda.fechada_em)}</span></div>
       <div class="historico-linha"><span>Forma de pagamento</span><span>${formasLegenda[comanda.forma_pagamento] || comanda.forma_pagamento || '-'}</span></div>
-      <div class="historico-linha"><span>Subtotal (pedidos)</span><span>R$ ${formatarMoeda(comanda.subtotal)}</span></div>
-      <div class="historico-linha"><span>Gorjeta / Caixinha</span><span>R$ ${formatarMoeda(comanda.gorjeta)}</span></div>
-      <div class="historico-linha"><strong>Total</strong><strong>R$ ${formatarMoeda(comanda.total)}</strong></div>
+      <div class="historico-linha"><span>Subtotal (pedidos)</span><span>${formatarMoeda(comanda.subtotal)}</span></div>
+      <div class="historico-linha"><span>Gorjeta / Caixinha</span><span>${formatarMoeda(comanda.gorjeta)}</span></div>
+      <div class="historico-linha"><strong>Total</strong><strong>${formatarMoeda(comanda.total)}</strong></div>
       <div class="titulo-secao" style="margin-top:14px;">Itens pedidos</div>
       ${(comanda.rodadas || []).map(rodada => `
         <div class="historico-rodada">
@@ -1120,7 +1120,7 @@ async function abrirDetalheHistorico(comandaId) {
           ${(Array.isArray(rodada.itens) ? rodada.itens : []).map(item => `
             <div class="historico-linha" style="border:none;padding:2px 0;">
               <span>${item.quantidade}x ${escaparHtml(item.nome)}</span>
-              <span>R$ ${formatarMoeda(item.preco * item.quantidade)}</span>
+              <span>${formatarMoeda(item.preco * item.quantidade)}</span>
             </div>
           `).join('')}
           ${rodada.observacoes ? `<div class="ajuda" style="margin-top:4px;">Obs: ${escaparHtml(rodada.observacoes)}</div>` : ''}
