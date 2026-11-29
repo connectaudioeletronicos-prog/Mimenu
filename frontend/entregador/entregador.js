@@ -373,9 +373,30 @@ let pedidoOfertaAtual = null;
 let paradasRotaAtual = []; // array de pedidos com status 'saiu_entrega' (rota atual, 1 ou mais paradas)
 let plantaoAtualCache = null; // ultimo resumo de /plantao/atual (usado no Resumo do dia e no menu)
 
-// IDs de pedido cuja caixinha ja foi avisada (toast) nesta sessao -- evita
-// repetir o aviso a cada ciclo do polling (5 em 5s).
-const caixinhasJaNotificadas = new Set();
+// Pedidos cuja caixinha ja foi avisada (toast) -- evita repetir o aviso a
+// cada ciclo do polling (5 em 5s) E ao recarregar a pagina. Fica salvo no
+// localStorage como { idDoPedido: timestampDoAviso }; entradas com mais de
+// 2 dias sao descartadas pra lista nao crescer pra sempre.
+const CHAVE_CAIXINHAS_NOTIFICADAS = 'mimenu_entregador_caixinhas_notificadas';
+const VALIDADE_CAIXINHA_NOTIFICADA_MS = 2 * 24 * 60 * 60 * 1000;
+function lerCaixinhasNotificadas() {
+  try {
+    const bruto = JSON.parse(localStorage.getItem(CHAVE_CAIXINHAS_NOTIFICADAS) || '{}');
+    const limite = Date.now() - VALIDADE_CAIXINHA_NOTIFICADA_MS;
+    const valido = {};
+    Object.keys(bruto).forEach((id) => { if (bruto[id] >= limite) valido[id] = bruto[id]; });
+    return valido;
+  } catch {
+    return {};
+  }
+}
+function salvarCaixinhasNotificadas(lista) {
+  try {
+    localStorage.setItem(CHAVE_CAIXINHAS_NOTIFICADAS, JSON.stringify(lista));
+  } catch {
+    // storage cheio/bloqueado: no pior caso o aviso pode repetir uma vez.
+  }
+}
 const MINUTOS_ATRASO_AVISO_CAIXINHA = 15;
 
 // A caixinha nao aparece mais como um campo fixo na tela (ver "DETALHES DA
@@ -385,14 +406,18 @@ const MINUTOS_ATRASO_AVISO_CAIXINHA = 15;
 // pedido). Roda a cada ciclo do polling normal da rota atual.
 function verificarCaixinhasParaNotificar(paradas) {
   const agora = Date.now();
+  const jaNotificadas = lerCaixinhasNotificadas();
+  let mudou = false;
   paradas.forEach((p) => {
     const valor = gorjetaDaEntrega(p);
-    if (valor <= 0 || !p.criado_em || caixinhasJaNotificadas.has(p.id)) return;
+    if (valor <= 0 || !p.criado_em || jaNotificadas[p.id]) return;
     const minutosDesdeLancamento = (agora - new Date(p.criado_em).getTime()) / 60000;
     if (minutosDesdeLancamento < MINUTOS_ATRASO_AVISO_CAIXINHA) return;
-    caixinhasJaNotificadas.add(p.id);
+    jaNotificadas[p.id] = agora;
+    mudou = true;
     mostrarToast(`🎉 Caixinha de ${formatarMoeda(valor)} no pedido #${p.numero_pedido ?? '-'}!`);
   });
+  if (mudou) salvarCaixinhasNotificadas(jaNotificadas);
 }
 
 async function verificarOfertaOuEntregaAtual() {
