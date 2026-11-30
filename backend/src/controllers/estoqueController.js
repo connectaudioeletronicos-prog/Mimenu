@@ -146,7 +146,11 @@ async function ajustarManual(req, res) {
     if (prodRes.rows.length === 0) return res.status(404).json({ erro: 'Produto nao encontrado.' });
     const produto = prodRes.rows[0];
 
-    await query('UPDATE produtos SET estoque = $1 WHERE id = $2', [novoEstoque, produto_id]);
+    // Ajuste a zero (produto com controle de estoque): sai de venda sozinho.
+    await query(
+      'UPDATE produtos SET estoque = $1, disponivel = CASE WHEN $1::int <= 0 AND controla_estoque THEN false ELSE disponivel END WHERE id = $2',
+      [novoEstoque, produto_id]
+    );
 
     await registrarMovimentacao({
       estabelecimentoId: req.estabelecimentoId,
