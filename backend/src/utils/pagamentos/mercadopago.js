@@ -81,6 +81,17 @@ async function consultarPagamento({ accessToken, idPagamento }) {
   };
 }
 
+// Cancela um pagamento AINDA PENDENTE (ex: cliente fechou a tela do Pix sem
+// pagar) -- assim o QR Code deixa de poder ser pago depois que o pedido ja
+// foi descartado. Se o pagamento ja foi aprovado, o Mercado Pago recusa o
+// cancelamento (quem chama deve consultar o status antes).
+async function cancelarPagamento({ accessToken, idPagamento }) {
+  const client = new MercadoPagoConfig({ accessToken, options: { timeout: 8000 } });
+  const payment = new Payment(client);
+  const resultado = await payment.cancel({ id: idPagamento });
+  return { idPagamento: String(resultado.id), status: mapearStatus(resultado.status) };
+}
+
 // Traduz os status do Mercado Pago pro vocabulario que o resto do sistema
 // ja usa em pedidos.status_pagamento ('pendente' / 'pago' / 'recusado').
 function mapearStatus(statusMercadoPago) {
@@ -89,4 +100,4 @@ function mapearStatus(statusMercadoPago) {
   return 'pendente'; // pending, in_process, in_mediation etc.
 }
 
-module.exports = { criarCobrancaPix, criarCobrancaCartao, consultarPagamento };
+module.exports = { criarCobrancaPix, criarCobrancaCartao, consultarPagamento, cancelarPagamento };
