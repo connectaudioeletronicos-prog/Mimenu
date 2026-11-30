@@ -503,7 +503,20 @@ function abrirModalProduto(produtoId) {
   document.getElementById('modal-produto').classList.remove('oculto');
 }
 
+// Etapa "Seus dados" do carrinho: o botao voltar do celular volta pra lista
+// de itens (em vez de sair do site).
+function empilharEtapaCheckout() {
+  if (!window.VoltarCelular) return;
+  VoltarCelular.empilhar('carrinho-checkout', () => {
+    document.getElementById('carrinho-etapa-checkout').classList.add('oculto');
+    document.getElementById('carrinho-etapa-itens').classList.remove('oculto');
+  });
+}
+
 function fecharModais() {
+  // Fechar o carrinho (X) com um Pix/cartao ainda aguardando pagamento =
+  // desistir da compra: o pedido escondido e descartado e nada chega pro lojista.
+  cancelarPagamentoPendenteCliente();
   document.querySelectorAll('.modal').forEach(m => m.classList.add('oculto'));
 }
 
@@ -554,6 +567,7 @@ async function atualizarBadgeNotificacoes() {
 }
 
 function configurarEventosGlobais() {
+  if (window.VoltarCelular) VoltarCelular.observarModais('.modal');
   verificarBloqueioHorario();
   const linkMinhaConta = document.getElementById('link-minha-conta');
   if (linkMinhaConta) linkMinhaConta.setAttribute('href', linkComSlug('minha-conta.html'));
@@ -779,6 +793,7 @@ async function irParaCheckout() {
 
   document.getElementById('carrinho-etapa-itens').classList.add('oculto');
   document.getElementById('carrinho-etapa-checkout').classList.remove('oculto');
+  empilharEtapaCheckout();
 
   // Sempre comeca em "Entrega" e "Sem gorjeta", pra nao herdar escolha de
   // um pedido anterior por engano.
@@ -918,8 +933,11 @@ async function finalizarPedido(evento) {
     }
 
     const resultado = await enviarPedido(SLUG_ESTABELECIMENTO, dadosPedido);
+    const aguardandoPagamento = resultado.pedido.status_pedido === 'aguardando_pagamento';
     mostrarConfirmacao(resultado, formaPagamento);
-    Carrinho.limpar();
+    // Pix/cartao em analise: o carrinho so esvazia quando o pagamento
+    // confirmar -- se o cliente desistir, as compras continuam la.
+    if (!aguardandoPagamento) Carrinho.limpar();
   } catch (erro) {
     alert(erro.message || 'Nao foi possivel enviar o pedido. Tente novamente.');
   } finally {
@@ -943,9 +961,45 @@ function linkWhatsapp(numero) {
   return `https://wa.me/${normalizarNumeroWhatsapp(numero)}`;
 }
 
+// Pagamento online (Pix / cartao em analise) aguardando confirmacao.
+// Enquanto isso o pedido NAO existe pro lojista -- so passa a existir
+// quando o pagamento for confirmado.
+let PAGAMENTO_PENDENTE = null; // { pedidoId, intervalo }
+
+// Desiste do pagamento pendente. Se o servidor avisar que o Pix ja tinha
+// sido pago, devolve { pago: true } (o pedido foi emitido normalmente).
+async function cancelarPagamentoPendenteCliente() {
+  if (!PAGAMENTO_PENDENTE) return null;
+  const { pedidoId, intervalo } = PAGAMENTO_PENDENTE;
+  PAGAMENTO_PENDENTE = null;
+  clearInterval(intervalo);
+  try {
+    const resultado = await cancelarPagamentoPedido(SLUG_ESTABELECIMENTO, pedidoId);
+    if (resultado && resultado.pago) {
+      Carrinho.limpar();
+      alert('Seu pagamento foi identificado! Seu pedido foi enviado para a loja.');
+    }
+    return resultado;
+  } catch (erro) {
+    return null;
+  }
+}
+
+// Fechou a aba/navegador no meio do Pix: avisa o servidor pra descartar.
+window.addEventListener('pagehide', () => {
+  if (!PAGAMENTO_PENDENTE) return;
+  navigator.sendBeacon(`${API_BASE_URL}/publico/${encodeURIComponent(SLUG_ESTABELECIMENTO)}/pedidos/${PAGAMENTO_PENDENTE.pedidoId}/cancelar-pagamento`);
+});
+
+function textoCodigoPedido(pedido) {
+  return pedido.numero_pedido ? `#${pedido.numero_pedido}` : `#${String(pedido.id).substring(0, 8)}`;
+}
+
 function mostrarConfirmacao(resultado, formaPagamento) {
   document.getElementById('carrinho-etapa-checkout').classList.add('oculto');
   document.getElementById('carrinho-etapa-confirmacao').classList.remove('oculto');
+  if (window.VoltarCelular) VoltarCelular.fechar('carrinho-checkout');
+  const titulo = document.querySelector('#carrinho-etapa-confirmacao .modal__titulo');
   const conteudo = document.getElementById('confirmacao-conteudo');
   const whatsapp = DADOS.estabelecimento.whatsapp;
   const ehRetirada = resultado.pedido.tipo_pedido === 'retirada';
@@ -953,88 +1007,108 @@ function mostrarConfirmacao(resultado, formaPagamento) {
   const textoTempo = ehRetirada
     ? `Tempo estimado de preparo: ~${minutos} min. Assim que ficar pronto, avisamos por aqui.`
     : `Tempo estimado de preparo + entrega: ~${minutos + 20} min.`;
+  const botaoWhatsapp = whatsapp ? `
+    <a class="botao-primario" style="display:block;text-align:center;text-decoration:none;margin-top:14px;"
+       href="${linkWhatsapp(whatsapp)}" target="_blank" rel="noopener">
+      Falar no WhatsApp
+    </a>` : '';
 
-  if (formaPagamento === 'pix' && resultado.pagamento?.qr_code_base64) {
-    conteudo.innerHTML = `
-      <div class="confirmacao-pix">
-        <p>Escaneie o QR Code para pagar via Pix:</p>
-        <img src="data:image/png;base64,${resultado.pagamento.qr_code_base64}" alt="QR Code Pix">
-        <p style="font-size:0.8rem;color:var(--cor-texto-claro);">Ou copie o codigo:</p>
-        <textarea class="confirmacao-pix__copiar" readonly rows="3">${resultado.pagamento.qr_code || ''}</textarea>
-        <div class="confirmacao-status" id="status-pagamento-pix">Aguardando pagamento...</div>
-      </div>
-    `;
-    monitorarPagamentoPix(resultado.pedido.id);
-  } else if (formaPagamento === 'cartao' && resultado.pedido.status_pagamento === 'pago') {
-    conteudo.innerHTML = `
-      <div class="confirmacao-sucesso">
-        <div class="confirmacao-sucesso__icone">✅</div>
-        <p>Pagamento aprovado! Pedido <strong>#${resultado.pedido.id.substring(0, 8)}</strong> recebido.</p>
-        <p style="margin-top:8px;color:var(--cor-texto-claro);">⏱️ ${textoTempo}</p>
-        ${whatsapp ? `
-          <a class="botao-primario" style="display:block;text-align:center;text-decoration:none;margin-top:14px;"
-             href="${linkWhatsapp(whatsapp)}" target="_blank" rel="noopener">
-            Falar no WhatsApp
-          </a>` : ''}
-      </div>
-    `;
-  } else if (formaPagamento === 'cartao' && resultado.aviso_pagamento) {
-    conteudo.innerHTML = `
-      <div class="confirmacao-sucesso">
-        <div class="confirmacao-sucesso__icone">⚠️</div>
-        <p>Seu pedido foi recebido, mas o pagamento não foi concluído:</p>
-        <p style="margin-top:8px;color:var(--cor-texto-claro);">${escaparAspas(resultado.aviso_pagamento)}</p>
-        ${whatsapp ? `
-          <p style="margin-top:8px;color:var(--cor-texto-claro);">Fale com a loja para combinar outra forma de pagamento.</p>
-          <a class="botao-primario" style="display:block;text-align:center;text-decoration:none;margin-top:14px;"
-             href="${linkWhatsapp(whatsapp)}" target="_blank" rel="noopener">
-            Falar no WhatsApp
-          </a>` : ''}
-      </div>
-    `;
-  } else {
-    conteudo.innerHTML = `
-      <div class="confirmacao-sucesso">
-        <div class="confirmacao-sucesso__icone">✅</div>
-        <p>Seu pedido <strong>#${resultado.pedido.id.substring(0, 8)}</strong> foi recebido!</p>
-        <p style="margin-top:8px;color:var(--cor-texto-claro);">
-          ${formaPagamento === 'dinheiro' ? 'Pagamento em dinheiro na entrega.' : ''}
-        </p>
-        <p style="margin-top:8px;color:var(--cor-texto-claro);">⏱️ ${textoTempo}</p>
-        ${whatsapp ? `
-          <a class="botao-primario" style="display:block;text-align:center;text-decoration:none;margin-top:14px;"
-             href="${linkWhatsapp(whatsapp)}" target="_blank" rel="noopener">
-            Falar no WhatsApp
-          </a>` : ''}
-      </div>
-    `;
+  const htmlSucesso = (pedido, abertura) => `
+    <div class="confirmacao-sucesso">
+      <div class="confirmacao-sucesso__icone">✅</div>
+      <p>${abertura}Pedido <strong>${textoCodigoPedido(pedido)}</strong> recebido!</p>
+      <p style="margin-top:8px;color:var(--cor-texto-claro);">⏱️ ${textoTempo}</p>
+      ${botaoWhatsapp}
+    </div>`;
+
+  const aguardando = resultado.pedido.status_pedido === 'aguardando_pagamento';
+  const botaoCancelar = `<button type="button" id="botao-cancelar-pagamento" class="botao-primario"
+      style="display:block;width:100%;margin-top:14px;background:transparent;color:var(--cor-texto);border:1px solid var(--cor-borda, #ccc);">
+      Cancelar pagamento</button>`;
+
+  if (aguardando) {
+    if (titulo) titulo.textContent = 'Aguardando pagamento';
+    if (formaPagamento === 'pix' && resultado.pagamento?.qr_code_base64) {
+      conteudo.innerHTML = `
+        <div class="confirmacao-pix">
+          <p>Escaneie o QR Code para pagar via Pix:</p>
+          <img src="data:image/png;base64,${resultado.pagamento.qr_code_base64}" alt="QR Code Pix">
+          <p style="font-size:0.8rem;color:var(--cor-texto-claro);">Ou copie o codigo:</p>
+          <textarea class="confirmacao-pix__copiar" readonly rows="3">${resultado.pagamento.qr_code || ''}</textarea>
+          <div class="confirmacao-status" id="status-pagamento-pix">Aguardando pagamento...</div>
+          <p style="font-size:0.78rem;color:var(--cor-texto-claro);margin-top:6px;">Seu pedido so e enviado para a loja depois que o pagamento for confirmado.</p>
+          ${botaoCancelar}
+        </div>`;
+    } else {
+      conteudo.innerHTML = `
+        <div class="confirmacao-pix">
+          <div class="confirmacao-status" id="status-pagamento-pix">⏳ Pagamento em analise pela operadora...</div>
+          <p style="font-size:0.78rem;color:var(--cor-texto-claro);margin-top:6px;">Seu pedido so e enviado para a loja depois que o pagamento for aprovado.</p>
+          ${botaoCancelar}
+        </div>`;
+    }
+
+    document.getElementById('botao-cancelar-pagamento').addEventListener('click', async () => {
+      const r = await cancelarPendenteEVoltar();
+      if (r && r.pago && r.pedido) {
+        if (titulo) titulo.textContent = 'Pedido recebido!';
+        conteudo.innerHTML = htmlSucesso(r.pedido, 'Pagamento confirmado! ');
+      }
+    });
+    monitorarPagamento(resultado.pedido.id, (pedidoPago) => {
+      if (titulo) titulo.textContent = 'Pedido recebido!';
+      conteudo.innerHTML = htmlSucesso(pedidoPago, 'Pagamento confirmado! ');
+    });
+    return;
   }
+
+  if (titulo) titulo.textContent = 'Pedido recebido!';
+  const abertura = formaPagamento === 'dinheiro'
+    ? 'Pagamento em dinheiro na entrega/retirada. '
+    : (formaPagamento === 'cartao' ? 'Pagamento aprovado! ' : '');
+  conteudo.innerHTML = htmlSucesso(resultado.pedido, abertura);
 }
 
-async function monitorarPagamentoPix(pedidoId) {
-  const elementoStatus = document.getElementById('status-pagamento-pix');
+// Botao "Cancelar pagamento": descarta o pagamento pendente e volta pro
+// checkout com o carrinho intacto (se o Pix ja tinha caido, devolve o
+// resultado pra tela mostrar a confirmacao).
+async function cancelarPendenteEVoltar() {
+  const resultado = await cancelarPagamentoPendenteCliente();
+  if (resultado && resultado.pago) return resultado;
+  document.getElementById('carrinho-etapa-confirmacao').classList.add('oculto');
+  document.getElementById('carrinho-etapa-checkout').classList.remove('oculto');
+  empilharEtapaCheckout();
+  return resultado;
+}
+
+// Fica consultando o servidor ate o pagamento cair (ou ser recusado).
+function monitorarPagamento(pedidoId, aoPagar) {
   let tentativas = 0;
   const intervalo = setInterval(async () => {
     tentativas++;
-    if (tentativas > 40) {
+    const elementoStatus = document.getElementById('status-pagamento-pix');
+    if (!elementoStatus) { clearInterval(intervalo); return; }
+    if (tentativas > 180) { // ~15 min
       clearInterval(intervalo);
-      if (elementoStatus) elementoStatus.textContent = 'Ainda nao identificamos o pagamento. Verifique pelo WhatsApp.';
+      elementoStatus.textContent = 'Ainda nao identificamos o pagamento. Se ja pagou, aguarde um instante ou fale com a loja.';
       return;
     }
     try {
       const status = await consultarStatusPedido(SLUG_ESTABELECIMENTO, pedidoId);
-      if (!elementoStatus) { clearInterval(intervalo); return; }
-      if (status.status_pagamento === 'aprovado') {
-        elementoStatus.textContent = '✅ Pagamento confirmado!';
-        elementoStatus.style.color = 'var(--cor-sucesso)';
+      if (status.status_pagamento === 'pago') {
         clearInterval(intervalo);
-      } else if (status.status_pagamento === 'rejeitado' || status.status_pagamento === 'cancelado') {
+        PAGAMENTO_PENDENTE = null;
+        Carrinho.limpar();
+        aoPagar(status);
+      } else if (status.status_pagamento === 'recusado') {
+        clearInterval(intervalo);
+        PAGAMENTO_PENDENTE = null;
         elementoStatus.textContent = '❌ Pagamento nao foi concluido.';
         elementoStatus.style.color = 'var(--cor-erro)';
-        clearInterval(intervalo);
       }
     } catch (erro) {}
-  }, 6000);
+  }, 5000);
+  PAGAMENTO_PENDENTE = { pedidoId, intervalo };
 }
 
 function escaparHtml(texto) {
