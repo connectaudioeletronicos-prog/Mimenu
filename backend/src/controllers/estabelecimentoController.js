@@ -24,7 +24,7 @@ async function buscarPorSlug(req, res) {
               cor_botoes, fonte, tema, texto_apresentacao, whatsapp, telefone,
               endereco, instagram, facebook, linkedin, email_contato,
               horario_funcionamento, mp_public_key, ativo, tempo_preparo_min,
-              termos_uso, politica_privacidade, cookies, reserva_mesa_ativa, endereco_visivel
+              termos_uso, politica_privacidade, cookies, reserva_mesa_ativa, endereco_visivel, atendimento_mesa_ativo
        FROM estabelecimentos WHERE slug = $1`,
       [slug]
     );
@@ -53,7 +53,9 @@ async function buscarPorSlug(req, res) {
 
     const produtosResult = await query(
       `SELECT id, categoria_id, codigo, nome, descricao, preco, preco_promocional, foto_url, ordem
-       FROM produtos WHERE estabelecimento_id = $1 AND disponivel = true ORDER BY ordem ASC`,
+       FROM produtos WHERE estabelecimento_id = $1 AND disponivel = true
+         AND NOT (controla_estoque = true AND COALESCE(estoque, 0) <= 0)
+       ORDER BY ordem ASC`,
       [estabelecimento.id]
     );
 
@@ -144,7 +146,7 @@ async function buscarMeuEstabelecimento(req, res) {
               endereco, instagram, facebook, linkedin, email_contato,
               horario_funcionamento, dominio_proprio,
               mp_public_key, plano, criado_em,
-              termos_uso, politica_privacidade, cookies, reserva_mesa_ativa, endereco_visivel,
+              termos_uso, politica_privacidade, cookies, reserva_mesa_ativa, endereco_visivel, atendimento_mesa_ativo,
               estoque_modulo_ativo, estoque_senha_protegida, pagamento_senha_protegida
        FROM estabelecimentos WHERE id = $1`,
       [req.estabelecimentoId]
@@ -288,6 +290,29 @@ async function verificarSenhaPagamento(req, res) {
   }
 }
 
+// ---------- Atendimento em mesa (app do garcom) ----------
+// E o unico canal que manda pedido pra cozinha SEM pagamento antes (a mesa
+// paga no fechamento da comanda). Por isso fica DESLIGADO por padrao e so o
+// proprietario liga/desliga, confirmando a PROPRIA senha de login.
+async function alternarAtendimentoMesa(req, res) {
+  try {
+    const { ativo, senha } = req.body;
+    if (!senha) return res.status(400).json({ erro: 'Confirme a senha do proprietario para alterar essa configuracao.' });
+
+    const resultado = await query('SELECT senha_hash FROM estabelecimentos WHERE id = $1', [req.estabelecimentoId]);
+    if (resultado.rows.length === 0) return res.status(404).json({ erro: 'Estabelecimento nao encontrado.' });
+
+    const senhaCorreta = await bcrypt.compare(senha, resultado.rows[0].senha_hash);
+    if (!senhaCorreta) return res.status(401).json({ erro: 'Senha incorreta.' });
+
+    await query('UPDATE estabelecimentos SET atendimento_mesa_ativo = $1 WHERE id = $2', [!!ativo, req.estabelecimentoId]);
+    res.json({ atendimento_mesa_ativo: !!ativo });
+  } catch (error) {
+    console.error('Erro ao alterar atendimento em mesa:', error);
+    res.status(500).json({ erro: 'Erro interno.' });
+  }
+}
+
 async function alternarProtecaoSenhaPagamento(req, res) {
   try {
     const { ativo, senha } = req.body;
@@ -360,6 +385,7 @@ module.exports = {
   buscarPorSlug,
   buscarMeuEstabelecimento,
   buscarContatoPublico,
+  alternarAtendimentoMesa,
   atualizarConfiguracoes,
   uploadLogo,
   uploadLogoApps,
