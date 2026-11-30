@@ -804,10 +804,14 @@ function abrirMenuLista() {
   telaAnteriorMenu = document.querySelector('.tela:not(.oculto)')?.id || telaAnteriorMenu;
   mostrarTela('tela-menu-lista');
   salvarEstadoMenu({ secao: null });
+  // Botao voltar do celular: fecha o menu e volta pra tela de antes (em vez
+  // de sair do app).
+  if (window.VoltarCelular) VoltarCelular.empilhar('menu-lista', fecharMenuLista);
 }
 function fecharMenuLista() {
   salvarEstadoMenu(null);
   mostrarTela(telaAnteriorMenu);
+  if (window.VoltarCelular) VoltarCelular.fechar('menu-lista');
 }
 
 // Abre uma secao do menu (Rota em andamento, Rotas realizadas, etc.) como
@@ -816,6 +820,8 @@ function abrirSecaoDoMenu(secao) {
   menuSecaoAtiva = secao;
   document.getElementById('menu-detalhe-titulo').textContent = TITULOS_MENU[secao] || '';
   mostrarTela('tela-menu-detalhe');
+  // Botao voltar do celular: volta pra lista do menu (nao sai do app).
+  if (window.VoltarCelular) VoltarCelular.empilhar('menu-detalhe', voltarParaListaMenu);
   exibirSecaoMenu(secao);
   salvarEstadoMenu({ secao });
   // Enquanto a tela "Rota em andamento" estiver aberta, mantem os dados
@@ -831,6 +837,7 @@ function voltarParaListaMenu() {
   menuSecaoAtiva = null;
   mostrarTela('tela-menu-lista');
   salvarEstadoMenu({ secao: null });
+  if (window.VoltarCelular) VoltarCelular.fechar('menu-detalhe');
 }
 
 // Reabre, apos o boot da pagina, a tela do menu que estava aberta antes de
