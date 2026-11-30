@@ -49,4 +49,13 @@ async function consultarPagamento(estabelecimento, idPagamento) {
   return provedor.consultarPagamento({ accessToken, idPagamento });
 }
 
-module.exports = { criarCobrancaPix, criarCobrancaCartao, consultarPagamento };
+async function cancelarPagamento(estabelecimento, idPagamento) {
+  const provedor = obterProvedor(estabelecimento);
+  if (!estabelecimento.mp_access_token) {
+    throw new Error('Essa loja ainda nao configurou a chave de pagamento em Configurações > Pagamento.');
+  }
+  const accessToken = descriptografar(estabelecimento.mp_access_token);
+  return provedor.cancelarPagamento({ accessToken, idPagamento });
+}
+
+module.exports = { criarCobrancaPix, criarCobrancaCartao, consultarPagamento, cancelarPagamento };
