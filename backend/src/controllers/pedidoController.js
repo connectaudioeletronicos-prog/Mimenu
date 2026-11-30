@@ -2,7 +2,7 @@ const { query } = require('../config/database');
 const { uploadImagem } = require('../utils/storage');
 const { validarFormatoCep, validarCepViaCep } = require('../utils/geocoding');
 const { validarTelefone } = require('../utils/validadores');
-const { baixarEstoquePorVenda } = require('../utils/estoque');
+const { baixarEstoquePorVenda, mensagemSemEstoque } = require('../utils/estoque');
 const { resolverIntervalo } = require('../utils/periodo');
 const { agoraNoFuso } = require('../utils/horario');
 const { proximoNumero } = require('../utils/numeracao');
@@ -31,6 +31,156 @@ async function gerarCobrancaPixParaPedido(estabelecimento, pedido, emailPagador)
     [cobranca.idPagamento, cobranca.qrCode, cobranca.qrCodeBase64, cobranca.expiraEm, pedido.id]
   );
   return atualizado.rows[0];
+}
+
+// ===================================================================
+// REGRA: o pedido so EXISTE pro lojista depois de pago.
+// Pagamento ONLINE (Pix / cartao) -> o pedido nasce "escondido"
+// (status_pedido = 'aguardando_pagamento'): nao aparece no painel, nao tem
+// numero, nao baixa estoque, nao entra em relatorio. So vira pedido de
+// verdade (emitirPedidoPago) quando o pagamento for CONFIRMADO. Se o cliente
+// desistir (X) ou o pagamento falhar, o pedido escondido e descartado.
+// Dinheiro (pago na entrega/retirada) continua entrando direto como 'novo'.
+// ===================================================================
+const FORMAS_PAGAMENTO_ONLINE = ['pix', 'cartao'];
+
+async function salvarClienteDoPedido(estabelecimentoId, { nome, telefone, endereco, cep }) {
+  try {
+    await query(
+      `INSERT INTO clientes (estabelecimento_id, nome, telefone, endereco, cep)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (estabelecimento_id, telefone)
+       DO UPDATE SET nome = EXCLUDED.nome,
+                     endereco = COALESCE(EXCLUDED.endereco, clientes.endereco),
+                     cep = COALESCE(EXCLUDED.cep, clientes.cep),
+                     atualizado_em = NOW()`,
+      [estabelecimentoId, nome, telefone, endereco || null, cep || null]
+    );
+  } catch (e) {
+    console.warn('Aviso: nao foi possivel salvar cliente automaticamente:', e.message);
+  }
+}
+
+// Transforma um pedido 'aguardando_pagamento' em pedido de verdade: marca
+// como pago, manda pra cozinha ('preparando'), gera o numero (so agora, pra
+// nao deixar buraco na numeracao), baixa o estoque e salva o cliente.
+// Atomico: se dois avisos de pagamento chegarem juntos, so um emite.
+// Devolve o pedido emitido, ou null se ele nao estava aguardando pagamento.
+async function emitirPedidoPago(pedidoId, estabelecimentoId) {
+  const reivindicado = await query(
+    `UPDATE pedidos SET status_pagamento = 'pago', status_pedido = 'preparando'
+     WHERE id = $1 AND estabelecimento_id = $2 AND status_pedido = 'aguardando_pagamento'
+     RETURNING *`,
+    [pedidoId, estabelecimentoId]
+  );
+  if (reivindicado.rows.length === 0) return null;
+  let pedido = reivindicado.rows[0];
+
+  const { numero, anoMes } = await proximoNumero(estabelecimentoId, 'pedido');
+  const numerado = await query(
+    `UPDATE pedidos SET numero_pedido = $1, numero_pedido_ano_mes = $2 WHERE id = $3 RETURNING *`,
+    [numero, anoMes, pedido.id]
+  );
+  pedido = numerado.rows[0];
+
+  const itens = typeof pedido.itens === 'string' ? JSON.parse(pedido.itens) : (pedido.itens || []);
+  baixarEstoquePorVenda(estabelecimentoId, itens, {
+    pedidoId: pedido.id,
+    funcionarioId: pedido.lancado_por_funcionario_id || null,
+    canalVenda: pedido.canal_venda
+  }).catch(e => console.error('Erro na baixa automatica de estoque:', e.message));
+
+  if (pedido.cliente_telefone && !['(balcao)', '(comanda)'].includes(pedido.cliente_telefone)) {
+    await salvarClienteDoPedido(estabelecimentoId, {
+      nome: pedido.cliente_nome, telefone: pedido.cliente_telefone,
+      endereco: pedido.cliente_endereco, cep: pedido.cliente_cep
+    });
+  }
+  return pedido;
+}
+
+// Pedidos escondidos que ninguem pagou nem cancelou (ex: cliente fechou o
+// navegador) sao descartados depois de 2 dias (o Pix ja expirou).
+async function limparPedidosAbandonados() {
+  try {
+    await query(`DELETE FROM pedidos WHERE status_pedido = 'aguardando_pagamento' AND criado_em < NOW() - INTERVAL '2 days'`);
+  } catch (e) {
+    console.warn('Aviso: nao foi possivel limpar pedidos abandonados:', e.message);
+  }
+}
+
+// Desistencia do pagamento (cliente apertou X / cancelou). Antes de
+// descartar, confere no Mercado Pago: se o Pix JA foi pago, emite o pedido
+// (o cliente pagou, nao pode perder); se ainda esta pendente, cancela a
+// cobranca la tambem (o QR deixa de valer) e descarta o pedido escondido.
+async function cancelarPagamentoPendente(estabelecimentoId, pedidoId) {
+  const r = await query('SELECT * FROM pedidos WHERE id = $1 AND estabelecimento_id = $2', [pedidoId, estabelecimentoId]);
+  if (r.rows.length === 0) return { status: 404, corpo: { erro: 'Pedido nao encontrado.' } };
+  const pedido = r.rows[0];
+
+  if (pedido.status_pedido !== 'aguardando_pagamento') {
+    // Ja virou pedido de verdade (pago) -- nao da pra cancelar por aqui.
+    return { status: 200, corpo: { pago: pedido.status_pagamento === 'pago', cancelado: false, pedido } };
+  }
+
+  const estRes = await query('SELECT id, mp_access_token, provedor_pagamento FROM estabelecimentos WHERE id = $1', [estabelecimentoId]);
+  const est = estRes.rows[0];
+  if (pedido.mp_payment_id && est && est.mp_access_token) {
+    try {
+      const atual = await pagamentos.consultarPagamento(est, pedido.mp_payment_id);
+      if (atual.status === 'pago') {
+        const emitido = await emitirPedidoPago(pedido.id, estabelecimentoId);
+        return { status: 200, corpo: { pago: true, cancelado: false, pedido: emitido || pedido } };
+      }
+      if (atual.status === 'pendente') await pagamentos.cancelarPagamento(est, pedido.mp_payment_id);
+    } catch (erro) {
+      // Nao deu pra falar com o Mercado Pago agora. Mantem o pedido escondido
+      // (se o cliente ainda pagar, o webhook emite normalmente) e segue.
+      console.error('Aviso: nao foi possivel cancelar a cobranca no Mercado Pago:', erro.message);
+      return { status: 200, corpo: { pago: false, cancelado: true } };
+    }
+  }
+
+  await query(`DELETE FROM pedidos WHERE id = $1 AND status_pedido = 'aguardando_pagamento'`, [pedido.id]);
+  return { status: 200, corpo: { pago: false, cancelado: true } };
+}
+
+async function cancelarPagamentoPublico(req, res) {
+  try {
+    const estRes = await query('SELECT id FROM estabelecimentos WHERE slug = $1', [req.params.slug]);
+    if (estRes.rows.length === 0) return res.status(404).json({ erro: 'Estabelecimento nao encontrado.' });
+    const resultado = await cancelarPagamentoPendente(estRes.rows[0].id, req.params.id);
+    res.status(resultado.status).json(resultado.corpo);
+  } catch (error) {
+    console.error('Erro ao cancelar pagamento pendente:', error);
+    res.status(500).json({ erro: 'Erro ao cancelar o pagamento.' });
+  }
+}
+
+// Mesma coisa pro balcao (painel do lojista): cancelar o Pix na tela.
+async function cancelarPagamentoAdmin(req, res) {
+  try {
+    const resultado = await cancelarPagamentoPendente(req.estabelecimentoId, req.params.id);
+    res.status(resultado.status).json(resultado.corpo);
+  } catch (error) {
+    console.error('Erro ao cancelar pagamento pendente (balcao):', error);
+    res.status(500).json({ erro: 'Erro ao cancelar o pagamento.' });
+  }
+}
+
+// Status do pagamento de um pedido do balcao (a tela do Pix fica
+// consultando ate o pagamento cair).
+async function statusPagamentoAdmin(req, res) {
+  try {
+    const r = await query(
+      'SELECT id, numero_pedido, status_pedido, status_pagamento FROM pedidos WHERE id = $1 AND estabelecimento_id = $2',
+      [req.params.id, req.estabelecimentoId]
+    );
+    if (r.rows.length === 0) return res.status(404).json({ erro: 'Pedido nao encontrado.' });
+    res.json(r.rows[0]);
+  } catch (error) {
+    res.status(500).json({ erro: 'Erro ao consultar status.' });
+  }
 }
 
 async function criarPedido(req, res) {
@@ -83,10 +233,12 @@ async function criarPedido(req, res) {
     let subtotal = 0;
     const itensValidados = [];
     for (const item of itens) {
-      const prodRes = await query('SELECT id, nome, preco, preco_promocional, disponivel FROM produtos WHERE id = $1 AND estabelecimento_id = $2', [item.produto_id, estabelecimentoId]);
+      const prodRes = await query('SELECT id, nome, preco, preco_promocional, disponivel, controla_estoque, estoque FROM produtos WHERE id = $1 AND estabelecimento_id = $2', [item.produto_id, estabelecimentoId]);
       if (prodRes.rows.length === 0) return res.status(400).json({ erro: `Produto nao encontrado: ${item.produto_id}` });
       const produto = prodRes.rows[0];
       if (!produto.disponivel) return res.status(400).json({ erro: `Produto indisponivel: ${produto.nome}` });
+      const erroEstoque = mensagemSemEstoque(produto, item.quantidade);
+      if (erroEstoque) return res.status(400).json({ erro: erroEstoque });
       const preco = produto.preco_promocional && parseFloat(produto.preco_promocional) < parseFloat(produto.preco)
         ? parseFloat(produto.preco_promocional) : parseFloat(produto.preco);
       subtotal += preco * item.quantidade;
@@ -114,97 +266,98 @@ async function criarPedido(req, res) {
     // pelos relatorios/dashboard de estoque e vendas por canal.
     const canalVenda = ehRetirada ? 'retirada' : 'delivery';
 
-    const { numero: numeroPedidoPublico, anoMes: anoMesPedidoPublico } = await proximoNumero(estabelecimentoId, 'pedido');
+    limparPedidosAbandonados();
+
+    // Online (Pix/cartao): nasce escondido e SEM numero -- so ganha numero
+    // quando o pagamento for confirmado. Dinheiro: entra direto como 'novo'.
+    const ehOnline = FORMAS_PAGAMENTO_ONLINE.includes(forma_pagamento);
+    let numeroPedidoPublico = null;
+    let anoMesPedidoPublico = null;
+    if (!ehOnline) {
+      ({ numero: numeroPedidoPublico, anoMes: anoMesPedidoPublico } = await proximoNumero(estabelecimentoId, 'pedido'));
+    }
+    const statusPedidoInicial = ehOnline ? 'aguardando_pagamento' : 'novo';
+
     const pedidoRes = await query(
       `INSERT INTO pedidos (estabelecimento_id, cliente_nome, cliente_telefone, cliente_endereco, cliente_cep, observacoes, forma_pagamento, itens, subtotal, taxa_entrega, gorjeta, total, tipo_pedido, canal_venda, troco_para, status_pedido, status_pagamento, numero_pedido, numero_pedido_ano_mes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'novo','pendente',$16,$17) RETURNING *`,
-      [estabelecimentoId, cliente_nome, cliente_telefone, ehRetirada ? null : cliente_endereco, ehRetirada ? null : cliente_cep, observacoes || '', forma_pagamento, JSON.stringify(itensValidados), subtotal, taxaEntregaFinal, gorjetaFinal, total, tipoPedidoFinal, canalVenda, trocoParaFinal, numeroPedidoPublico, anoMesPedidoPublico]
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pendente',$17,$18) RETURNING *`,
+      [estabelecimentoId, cliente_nome, cliente_telefone, ehRetirada ? null : cliente_endereco, ehRetirada ? null : cliente_cep, observacoes || '', forma_pagamento, JSON.stringify(itensValidados), subtotal, taxaEntregaFinal, gorjetaFinal, total, tipoPedidoFinal, canalVenda, trocoParaFinal, statusPedidoInicial, numeroPedidoPublico, anoMesPedidoPublico]
     );
     const pedido = pedidoRes.rows[0];
 
-    // Baixa automatica de estoque -- nunca derruba a criacao do pedido em
-    // caso de erro (o proprio utilitario trata os erros internamente).
-    baixarEstoquePorVenda(estabelecimentoId, itensValidados, { pedidoId: pedido.id, canalVenda })
-      .catch(e => console.error('Erro na baixa automatica de estoque:', e.message));
+    // Descarta o pedido escondido quando o pagamento nao foi possivel: o
+    // cliente fica na tela de checkout pra tentar de novo, e nada chega no
+    // painel do lojista.
+    const recusarPagamento = async (mensagem, status = 402) => {
+      await query(`DELETE FROM pedidos WHERE id = $1 AND status_pedido = 'aguardando_pagamento'`, [pedido.id]);
+      return res.status(status).json({ erro: mensagem });
+    };
 
-    // Tenta salvar cliente automaticamente
-    try {
-      await query(
-        `INSERT INTO clientes (estabelecimento_id, nome, telefone, endereco, cep)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (estabelecimento_id, telefone)
-         DO UPDATE SET nome = EXCLUDED.nome,
-                       endereco = COALESCE(EXCLUDED.endereco, clientes.endereco),
-                       cep = COALESCE(EXCLUDED.cep, clientes.cep),
-                       atualizado_em = NOW()`,
-        [estabelecimentoId, cliente_nome, cliente_telefone, cliente_endereco || null, cliente_cep || null]
-      );
-    } catch (e) {
-      console.warn('Aviso: nao foi possivel salvar cliente automaticamente:', e.message);
+    // ---- Dinheiro: emite agora (pagamento acontece na entrega/retirada) ----
+    if (!ehOnline) {
+      baixarEstoquePorVenda(estabelecimentoId, itensValidados, { pedidoId: pedido.id, canalVenda })
+        .catch(e => console.error('Erro na baixa automatica de estoque:', e.message));
+      await salvarClienteDoPedido(estabelecimentoId, { nome: cliente_nome, telefone: cliente_telefone, endereco: cliente_endereco, cep: cliente_cep });
+      return res.status(201).json({ pedido, pagamento: null, aviso_pagamento: null, tempo_preparo_min: estRes.rows[0].tempo_preparo_min || 30 });
     }
 
-    // Se for Pix, gera a cobranca de verdade (QR Code) agora. Se der
-    // qualquer erro (chave nao configurada, Mercado Pago fora do ar etc.),
-    // o pedido continua criado como 'pendente', so nao vai ter QR --
-    // devolve o aviso pro cliente tentar outra forma de pagamento.
-    let pedidoFinal = pedido;
-    let pagamento = null;
-    let avisoPagamento = null;
+    // ---- Pix: gera o QR; o pedido so e emitido quando o webhook confirmar ----
     if (forma_pagamento === 'pix') {
+      let pedidoPix;
       try {
-        pedidoFinal = await gerarCobrancaPixParaPedido(estRes.rows[0], pedido, null);
-        pagamento = { qr_code: pedidoFinal.pix_qr_code, qr_code_base64: pedidoFinal.pix_qr_code_base64, expira_em: pedidoFinal.pix_expira_em };
+        pedidoPix = await gerarCobrancaPixParaPedido(estRes.rows[0], pedido, null);
       } catch (erroPix) {
         console.error('Erro ao gerar cobranca Pix:', erroPix.message);
-        avisoPagamento = 'Nao foi possivel gerar o QR Code Pix agora. Tente outra forma de pagamento ou fale com a loja.';
+        return recusarPagamento('Nao foi possivel gerar o QR Code Pix agora. Tente outra forma de pagamento ou fale com a loja.', 502);
       }
+      return res.status(201).json({
+        pedido: pedidoPix,
+        pagamento: { qr_code: pedidoPix.pix_qr_code, qr_code_base64: pedidoPix.pix_qr_code_base64, expira_em: pedidoPix.pix_expira_em },
+        aviso_pagamento: null,
+        tempo_preparo_min: estRes.rows[0].tempo_preparo_min || 30
+      });
     }
 
-    // Cartao no pedido do cliente e' SEMPRE cobrado online, na hora --
-    // nunca depende do toggle "cartao_online_presencial" (esse e' so pro
-    // atendimento presencial/comanda). Aqui o proprio cliente digitou o
-    // cartao no formulario do Mercado Pago no navegador, que devolveu um
-    // token seguro -- e' esse token que chega em token_cartao, nunca o
-    // numero do cartao em si.
-    if (forma_pagamento === 'cartao') {
-      if (!token_cartao) {
-        // Pedido ainda e' criado (fica pendente) pra nao perder a venda,
-        // mas sem cobranca nenhuma -- o cliente precisa tentar de novo.
-        avisoPagamento = 'Nao foi possivel processar o cartao (dados nao recebidos). Tente novamente ou escolha outra forma de pagamento.';
-      } else {
-        try {
-          const notificationUrl = `${process.env.BACKEND_URL}/api/webhooks/mercadopago?estabelecimento_id=${estabelecimentoId}`;
-          const cobranca = await pagamentos.criarCobrancaCartao(estRes.rows[0], {
-            valor: total,
-            descricao: `Pedido ${numeroPedidoPublico} - Palatos`,
-            referenciaExterna: `pedido:${pedido.id}`,
-            emailPagador: email_pagador || `pedido-${pedido.id.slice(0, 8)}@palatos.com.br`,
-            token: token_cartao,
-            parcelas: parcelas_cartao || 1,
-            metodoPagamentoId: metodo_pagamento_id,
-            notificationUrl
-          });
-
-          const atualizadoCartao = await query(
-            `UPDATE pedidos SET status_pagamento = $1, mp_payment_id = $2 WHERE id = $3 RETURNING *`,
-            [cobranca.status, cobranca.idPagamento, pedido.id]
-          );
-          pedidoFinal = atualizadoCartao.rows[0];
-
-          if (cobranca.status !== 'pago') {
-            avisoPagamento = 'Pagamento recusado pela operadora do cartao. Tente outro cartao ou escolha outra forma de pagamento.';
-          }
-        } catch (erroCartao) {
-          console.error('Erro ao cobrar cartao no pedido:', erroCartao.message);
-          avisoPagamento = 'Nao foi possivel processar o cartao agora. Tente novamente ou escolha outra forma de pagamento.';
-        }
-      }
+    // ---- Cartao: cobrado online na hora (nunca depende do toggle
+    // "cartao_online_presencial" -- esse e so pro atendimento presencial). O
+    // proprio cliente digitou o cartao no formulario do Mercado Pago, que
+    // devolveu um token seguro -- e' esse token que chega em token_cartao. ----
+    if (!token_cartao) {
+      return recusarPagamento('Nao foi possivel processar o cartao (dados nao recebidos). Tente novamente ou escolha outra forma de pagamento.', 400);
+    }
+    let cobranca;
+    try {
+      const notificationUrl = `${process.env.BACKEND_URL}/api/webhooks/mercadopago?estabelecimento_id=${estabelecimentoId}`;
+      cobranca = await pagamentos.criarCobrancaCartao(estRes.rows[0], {
+        valor: total,
+        descricao: `Pedido Palatos #${pedido.id.slice(0, 8)}`,
+        referenciaExterna: `pedido:${pedido.id}`,
+        emailPagador: email_pagador || `pedido-${pedido.id.slice(0, 8)}@palatos.com.br`,
+        token: token_cartao,
+        parcelas: parcelas_cartao || 1,
+        metodoPagamentoId: metodo_pagamento_id,
+        notificationUrl
+      });
+    } catch (erroCartao) {
+      console.error('Erro ao cobrar cartao no pedido:', erroCartao.message);
+      return recusarPagamento('Nao foi possivel processar o cartao agora. Tente novamente ou escolha outra forma de pagamento.', 502);
     }
 
-    res.status(201).json({
-      pedido: pedidoFinal,
-      pagamento,
-      aviso_pagamento: avisoPagamento,
+    await query(`UPDATE pedidos SET mp_payment_id = $1, status_pagamento = $2 WHERE id = $3`, [cobranca.idPagamento, cobranca.status, pedido.id]);
+
+    if (cobranca.status === 'pago') {
+      const emitido = await emitirPedidoPago(pedido.id, estabelecimentoId);
+      return res.status(201).json({ pedido: emitido || pedido, pagamento: null, aviso_pagamento: null, tempo_preparo_min: estRes.rows[0].tempo_preparo_min || 30 });
+    }
+    if (cobranca.status === 'recusado') {
+      return recusarPagamento('Pagamento recusado pela operadora do cartao. Tente outro cartao ou escolha outra forma de pagamento.');
+    }
+    // Pendente (em analise): o pedido continua escondido e o webhook emite
+    // quando o Mercado Pago aprovar.
+    return res.status(201).json({
+      pedido,
+      pagamento: { aguardando: true },
+      aviso_pagamento: null,
       tempo_preparo_min: estRes.rows[0].tempo_preparo_min || 30
     });
   } catch (error) {
@@ -220,7 +373,7 @@ async function consultarStatusPedido(req, res) {
     if (estRes.rows.length === 0) return res.status(404).json({ erro: 'Estabelecimento nao encontrado.' });
 
     const resultado = await query(
-      'SELECT id, status_pedido, status_pagamento FROM pedidos WHERE id = $1 AND estabelecimento_id = $2',
+      'SELECT id, numero_pedido, numero_pedido_ano_mes, tipo_pedido, status_pedido, status_pagamento FROM pedidos WHERE id = $1 AND estabelecimento_id = $2',
       [id, estRes.rows[0].id]
     );
     if (resultado.rows.length === 0) return res.status(404).json({ erro: 'Pedido nao encontrado.' });
@@ -306,12 +459,18 @@ async function webhookMercadoPago(req, res) {
     }
 
     if (confirmado.status === 'pago') {
-      await query(
-        `UPDATE pedidos SET status_pagamento = 'pago',
-                             status_pedido = CASE WHEN status_pedido = 'novo' THEN 'preparando' ELSE status_pedido END
-         WHERE id = $1 AND estabelecimento_id = $2 AND status_pagamento <> 'pago'`,
-        [referenciaId, estabelecimentoId]
-      );
+      // Pedido escondido (aguardando pagamento) so passa a existir AGORA.
+      const emitido = await emitirPedidoPago(referenciaId, estabelecimentoId);
+      if (!emitido) {
+        // Pedido antigo (criado antes dessa regra) ou ja emitido: mantem o
+        // comportamento de sempre.
+        await query(
+          `UPDATE pedidos SET status_pagamento = 'pago',
+                               status_pedido = CASE WHEN status_pedido = 'novo' THEN 'preparando' ELSE status_pedido END
+           WHERE id = $1 AND estabelecimento_id = $2 AND status_pagamento <> 'pago'`,
+          [referenciaId, estabelecimentoId]
+        );
+      }
     } else if (confirmado.status === 'recusado') {
       await query(
         `UPDATE pedidos SET status_pagamento = 'recusado' WHERE id = $1 AND estabelecimento_id = $2 AND status_pagamento = 'pendente'`,
@@ -372,7 +531,7 @@ async function listarHistoricoCompletoEntregas(req, res) {
 async function listarPedidosAdmin(req, res) {
   try {
     const { status } = req.query;
-    let sql = `SELECT * FROM pedidos WHERE estabelecimento_id = $1`;
+    let sql = `SELECT * FROM pedidos WHERE estabelecimento_id = $1 AND status_pedido <> 'aguardando_pagamento'`;
     const params = [req.estabelecimentoId];
 
     // Cada extensao (cozinha, entregador) so enxerga o que precisa:
@@ -424,7 +583,7 @@ async function contarPedidosAdmin(req, res) {
   try {
     const resultado = await query(
       `SELECT status_pedido, COUNT(*)::int AS total
-       FROM pedidos WHERE estabelecimento_id = $1
+       FROM pedidos WHERE estabelecimento_id = $1 AND status_pedido <> 'aguardando_pagamento'
        GROUP BY status_pedido`,
       [req.estabelecimentoId]
     );
@@ -707,6 +866,7 @@ async function listarPedidosCliente(req, res) {
              tipo_pedido, entregador_nome, avaliacao_entregador
       FROM pedidos
       WHERE estabelecimento_id = $1
+        AND status_pedido <> 'aguardando_pagamento'
         AND regexp_replace(cliente_telefone, '\\D', '', 'g') LIKE $2
       ORDER BY criado_em DESC
       LIMIT 100
@@ -813,12 +973,14 @@ async function criarPedidoManual(req, res) {
         return res.status(400).json({ erro: 'Item de pedido invalido.' });
       }
       const prodRes = await query(
-        'SELECT id, nome, preco, preco_promocional, disponivel FROM produtos WHERE id = $1 AND estabelecimento_id = $2',
+        'SELECT id, nome, preco, preco_promocional, disponivel, controla_estoque, estoque FROM produtos WHERE id = $1 AND estabelecimento_id = $2',
         [item.produto_id, req.estabelecimentoId]
       );
       if (prodRes.rows.length === 0) return res.status(400).json({ erro: `Produto nao encontrado: ${item.produto_id}` });
       const produto = prodRes.rows[0];
       if (!produto.disponivel) return res.status(400).json({ erro: `Produto indisponivel: ${produto.nome}` });
+      const erroEstoque = mensagemSemEstoque(produto, quantidade);
+      if (erroEstoque) return res.status(400).json({ erro: erroEstoque });
       const preco = produto.preco_promocional && parseFloat(produto.preco_promocional) < parseFloat(produto.preco)
         ? parseFloat(produto.preco_promocional) : parseFloat(produto.preco);
       subtotal += preco * quantidade;
@@ -839,13 +1001,15 @@ async function criarPedidoManual(req, res) {
       ? 'delivery'
       : (canaisValidos.includes(canal_venda) ? canal_venda : 'balcao');
 
-    // Pix precisa esperar a confirmacao de pagamento antes de ir pra
-    // cozinha: entra como 'novo' + 'pendente' e so vira 'preparando' + 'pago'
-    // quando o webhook do Mercado Pago confirmar. Dinheiro/cartao continuam
-    // como sempre -- o atendente ja cobrou na hora, entao ja nasce pago.
+    // REGRA: pedido do balcao so existe depois de pago. Pix fica ESCONDIDO
+    // ('aguardando_pagamento', sem numero, sem baixa de estoque, fora do
+    // painel) e so vira pedido de verdade quando o webhook do Mercado Pago
+    // confirmar. Dinheiro/cartao na maquininha: o atendente cobra na hora,
+    // entao o pedido ja nasce pago. (Unico caminho que entra sem pagamento
+    // e a comanda do app do garcom -- ver comandaController.)
     const ehPix = forma_pagamento === 'pix';
     const statusPagamentoInicial = ehPix ? 'pendente' : 'pago';
-    const statusPedidoInicial = ehPix ? 'novo' : 'preparando';
+    const statusPedidoInicial = ehPix ? 'aguardando_pagamento' : 'preparando';
 
     // Quem lancou esse pedido manualmente: se veio do gate de Atendimento
     // (Caixa/Gerente/Administrador autenticado com a PROPRIA senha), usa
@@ -878,7 +1042,11 @@ async function criarPedidoManual(req, res) {
       lancadoPorCargo = req.cargo;
     }
 
-    const { numero: numeroPedidoManual, anoMes: anoMesPedidoManual } = await proximoNumero(req.estabelecimentoId, 'pedido');
+    let numeroPedidoManual = null;
+    let anoMesPedidoManual = null;
+    if (!ehPix) {
+      ({ numero: numeroPedidoManual, anoMes: anoMesPedidoManual } = await proximoNumero(req.estabelecimentoId, 'pedido'));
+    }
     const resultado = await query(
       `INSERT INTO pedidos (
         estabelecimento_id, cliente_nome, cliente_telefone, itens, subtotal, taxa_entrega,
@@ -893,12 +1061,13 @@ async function criarPedidoManual(req, res) {
     const { registrarAuditoria } = require('./funcionarioController');
     await registrarAuditoria(req.estabelecimentoId, lancadoPorId, lancadoPorNome, 'CRIAR_PEDIDO_MANUAL', 'pedidos', pedido.id, null, pedido, req.ip);
 
-    // Baixa de estoque acontece na hora mesmo pra pedido Pix pendente --
-    // o produto ja saiu da cozinha reservado pra essa mesa. Se o pagamento
-    // for recusado depois, quem resolve isso e o fluxo de cancelamento
-    // manual (nao reestorna estoque sozinho aqui).
-    baixarEstoquePorVenda(req.estabelecimentoId, itensValidados, { pedidoId: pedido.id, funcionarioId: req.funcionarioId, canalVenda })
-      .catch(e => console.error('Erro na baixa automatica de estoque:', e.message));
+    // Estoque so baixa quando o pedido existe de verdade: agora, se ja foi
+    // pago na hora (dinheiro/maquininha); no Pix, so quando o pagamento
+    // cair (emitirPedidoPago).
+    if (!ehPix) {
+      baixarEstoquePorVenda(req.estabelecimentoId, itensValidados, { pedidoId: pedido.id, funcionarioId: req.funcionarioId, canalVenda })
+        .catch(e => console.error('Erro na baixa automatica de estoque:', e.message));
+    }
 
     let pagamento = null;
     let avisoPagamento = null;
@@ -909,7 +1078,9 @@ async function criarPedidoManual(req, res) {
         pagamento = { qr_code: pedido.pix_qr_code, qr_code_base64: pedido.pix_qr_code_base64, expira_em: pedido.pix_expira_em };
       } catch (erroPix) {
         console.error('Erro ao gerar cobranca Pix (pedido manual):', erroPix.message);
-        avisoPagamento = 'Nao foi possivel gerar o QR Code Pix agora. Escolha outra forma de pagamento.';
+        // Sem QR nao existe pedido: descarta o escondido e avisa.
+        await query(`DELETE FROM pedidos WHERE id = $1 AND status_pedido = 'aguardando_pagamento'`, [pedido.id]);
+        return res.status(502).json({ erro: 'Nao foi possivel gerar o QR Code Pix agora. Escolha outra forma de pagamento.' });
       }
     }
 
@@ -1404,6 +1575,9 @@ module.exports = {
   consultarStatusPedido,
   avaliarEntregador,
   webhookMercadoPago,
+  cancelarPagamentoPublico,
+  cancelarPagamentoAdmin,
+  statusPagamentoAdmin,
   listarPedidosAdmin,
   listarHistoricoCompletoEntregas,
   contarPedidosAdmin,
