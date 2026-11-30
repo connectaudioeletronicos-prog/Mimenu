@@ -47,6 +47,7 @@ router.post('/pagamento/verificar-senha', exigirPermissao('gerenciar_conta'), es
 
 // Configuracoes / Reserva de mesa (opcional, liga/desliga por loja)
 router.put('/configuracoes/reserva-mesa', exigirPermissao('gerenciar_conta'), reservaController.alternarReservaAtiva);
+router.put('/configuracoes/atendimento-mesa', exigirPermissao('gerenciar_conta'), estabelecimentoController.alternarAtendimentoMesa);
 router.get('/reservas', exigirPermissao('gerenciar_conta'), reservaController.listar);
 router.put('/reservas/:id/status', exigirPermissao('gerenciar_conta'), reservaController.atualizarStatus);
 
@@ -101,6 +102,8 @@ router.get('/pedidos/contagem', pedidoController.contarPedidosAdmin);
 // Pedido lancado manualmente pelo garcom/atendimento (balcao/mesa) --
 // ja entra direto em preparo, sem precisar do aceite do administrador.
 router.post('/pedidos', exigirPermissao('criar_pedidos'), pedidoController.criarPedidoManual);
+router.get('/pedidos/:id/status-pagamento', exigirPermissao('criar_pedidos'), pedidoController.statusPagamentoAdmin);
+router.post('/pedidos/:id/cancelar-pagamento', exigirPermissao('criar_pedidos'), pedidoController.cancelarPagamentoAdmin);
 
 // Comandas (mesa/cliente do app do garcom): abre, recebe rodadas de itens
 // (vao pra cozinha na hora) e so fecha/cobra no final. O historico de
