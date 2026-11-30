@@ -222,6 +222,11 @@ const apiAtualizarStatusPedido = (id, status_pedido) => chamarApiAdmin(`/pedidos
 const apiEntregasDetalhadasAdmin = (id, params = {}) => chamarApiAdmin(`/funcionarios/${id}/entregas-detalhadas?${new URLSearchParams(params).toString()}`);
 const apiCaixinhasAdmin = (id, params = {}) => chamarApiAdmin(`/funcionarios/${id}/caixinhas?${new URLSearchParams(params).toString()}`);
 const apiCriarPedidoManual = (dados) => chamarApiAdmin('/pedidos', { method: 'POST', body: dados });
+// Pix no balcao: o pedido so existe depois de pago -- a tela do QR consulta o
+// status e, se o atendente desistir, cancela a cobranca.
+const apiStatusPagamentoPedido = (id) => chamarApiAdmin(`/pedidos/${id}/status-pagamento`);
+const apiCancelarPagamentoPedido = (id) => chamarApiAdmin(`/pedidos/${id}/cancelar-pagamento`, { method: 'POST' });
+const apiAlternarAtendimentoMesa = (ativo, senha) => chamarApiAdmin('/configuracoes/atendimento-mesa', { method: 'PUT', body: { ativo, senha } });
 
 // intervalo: 'hoje' | 'ontem' | 'semana' | 'mes_atual' | 'trimestre' |
 // 'semestre' | 'geral' | 'personalizado' (junto com dataInicio/dataFim).
