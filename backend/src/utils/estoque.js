@@ -10,6 +10,26 @@
 const { query } = require('../config/database');
 const { enviarEmailGenerico } = require('./email');
 
+// REGRA ABSOLUTA: produto com controle de estoque e SEM nenhuma unidade esta
+// esgotado -- nao pode ser ativado na loja nem vendido por nenhum canal
+// (app do cliente, balcao, app do garcom). O lojista precisa dar entrada no
+// estoque primeiro.
+function estaEsgotado(produto) {
+  return !!produto.controla_estoque && (Number(produto.estoque) || 0) <= 0;
+}
+
+// Devolve a mensagem de erro se NAO da pra vender `quantidade` desse
+// produto agora (esgotado ou quantidade acima do que tem), ou null se ok.
+function mensagemSemEstoque(produto, quantidade) {
+  if (!produto.controla_estoque) return null;
+  const disponivel = Number(produto.estoque) || 0;
+  if (disponivel <= 0) return `Produto esgotado: ${produto.nome}. Inclua estoque antes de vender.`;
+  if (Number(quantidade) > disponivel) {
+    return `Estoque insuficiente de ${produto.nome}: restam apenas ${disponivel} unidade(s).`;
+  }
+  return null;
+}
+
 function calcularStatus(estoque, estoqueMinimo) {
   const qtd = Number(estoque) || 0;
   const minimo = Number(estoqueMinimo) || 0;
@@ -109,7 +129,12 @@ async function baixarEstoquePorVenda(estabelecimentoId, itensVendidos, { pedidoI
       const estoqueAtual = Number(produto.estoque) || 0;
       const novoEstoque = Math.max(0, estoqueAtual - Number(item.quantidade));
 
-      await query('UPDATE produtos SET estoque = $1 WHERE id = $2', [novoEstoque, produto.id]);
+      // Chegou a zero: o produto sai de venda sozinho (nao pode ficar ativo
+      // esgotado). O lojista reativa manualmente depois de repor o estoque.
+      await query(
+        'UPDATE produtos SET estoque = $1, disponivel = CASE WHEN $1::int <= 0 THEN false ELSE disponivel END WHERE id = $2',
+        [novoEstoque, produto.id]
+      );
 
       await registrarMovimentacao({
         estabelecimentoId,
@@ -131,6 +156,8 @@ async function baixarEstoquePorVenda(estabelecimentoId, itensVendidos, { pedidoI
 }
 
 module.exports = {
+  estaEsgotado,
+  mensagemSemEstoque,
   calcularStatus,
   registrarMovimentacao,
   verificarEDispararAlerta,
