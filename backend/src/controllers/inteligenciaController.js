@@ -57,7 +57,7 @@ async function obterMaisVendidoHoje(estabelecimentoId) {
   const resultado = await query(
     `SELECT item->>'nome' AS nome, SUM((item->>'quantidade')::int) AS quantidade
      FROM pedidos p, jsonb_array_elements(p.itens) AS item
-     WHERE p.estabelecimento_id = $1 AND p.status_pedido != 'cancelado'
+     WHERE p.estabelecimento_id = $1 AND p.status_pedido NOT IN ('cancelado', 'aguardando_pagamento')
        AND p.criado_em >= CURRENT_DATE
      GROUP BY item->>'nome'
      ORDER BY quantidade DESC
@@ -106,7 +106,7 @@ async function obterLucro30Dias(estabelecimentoId) {
        item->>'nome' AS nome,
        SUM((item->>'quantidade')::int) AS quantidade_vendida
      FROM pedidos p, jsonb_array_elements(p.itens) AS item
-     WHERE p.estabelecimento_id = $1 AND p.status_pedido != 'cancelado'
+     WHERE p.estabelecimento_id = $1 AND p.status_pedido NOT IN ('cancelado', 'aguardando_pagamento')
        AND p.criado_em >= NOW() - INTERVAL '30 days'
      GROUP BY produto_id, nome`,
     [estabelecimentoId]
@@ -171,7 +171,7 @@ async function obterCanalTopPorProduto(estabelecimentoId) {
     `SELECT item->>'nome' AS nome, COALESCE(p.canal_venda, 'delivery') AS canal,
             SUM((item->>'quantidade')::int) AS quantidade
      FROM pedidos p, jsonb_array_elements(p.itens) AS item
-     WHERE p.estabelecimento_id = $1 AND p.status_pedido != 'cancelado'
+     WHERE p.estabelecimento_id = $1 AND p.status_pedido NOT IN ('cancelado', 'aguardando_pagamento')
        AND p.criado_em >= NOW() - INTERVAL '30 days'
      GROUP BY item->>'nome', p.canal_venda`,
     [estabelecimentoId]
