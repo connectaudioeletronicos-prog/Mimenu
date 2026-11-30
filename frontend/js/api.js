@@ -31,6 +31,19 @@ async function consultarStatusPedido(slug, pedidoId) {
   return dados;
 }
 
+// Cliente desistiu do pagamento (fechou a tela do Pix / apertou cancelar):
+// o servidor descarta o pedido escondido e cancela a cobranca. Se o
+// pagamento ja tinha caido, devolve { pago: true } e o pedido e emitido.
+async function cancelarPagamentoPedido(slug, pedidoId) {
+  const resposta = await fetch(`${API_BASE_URL}/publico/${encodeURIComponent(slug)}/pedidos/${pedidoId}/cancelar-pagamento`, {
+    method: 'POST',
+    keepalive: true
+  });
+  const dados = await resposta.json().catch(() => ({}));
+  if (!resposta.ok) throw new Error(dados.erro || 'Nao foi possivel cancelar o pagamento.');
+  return dados;
+}
+
 async function buscarPedidosCliente(slug, telefone) {
   const telefoneLimpo = telefone.replace(/\D/g, '');
   const resposta = await fetch(`${API_BASE_URL}/publico/${encodeURIComponent(slug)}/pedidos/cliente/${telefoneLimpo}`);
