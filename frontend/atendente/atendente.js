@@ -1005,8 +1005,26 @@ document.getElementById('botao-confirmar-supervisor').addEventListener('click', 
 function abrirMenuLateral() {
   document.body.classList.add('menu-lateral--aberto');
   renderizarMenuLateral('comandas');
+  // Botao voltar do celular fecha o menu em vez de sair do site.
+  if (window.VoltarCelular) VoltarCelular.empilhar('menu-lateral', fecharMenuLateral);
 }
-function fecharMenuLateral() { document.body.classList.remove('menu-lateral--aberto'); }
+function fecharMenuLateral() {
+  document.body.classList.remove('menu-lateral--aberto');
+  if (window.VoltarCelular) VoltarCelular.fechar('menu-lateral');
+}
+
+// Janelas (mesa, pagamento, cartao, Pix, supervisor, historico): o voltar do
+// celular fecha a janela de cima usando o proprio botao de cancelar dela.
+if (window.VoltarCelular) {
+  VoltarCelular.observarModais('.modal', { botoesFechar: {
+    'modal-mesa': '#botao-cancelar-mesa',
+    'modal-pagamento': '#botao-cancelar-pagamento',
+    'modal-cartao': '#botao-cancelar-cartao',
+    'modal-pix': '#botao-cancelar-pix',
+    'modal-supervisor': '#botao-cancelar-supervisor',
+    'modal-historico': '#botao-fechar-historico'
+  } });
+}
 document.getElementById('botao-abrir-menu').addEventListener('click', abrirMenuLateral);
 document.getElementById('botao-fechar-menu').addEventListener('click', fecharMenuLateral);
 document.querySelectorAll('.menu-lateral__item').forEach(botao => {
