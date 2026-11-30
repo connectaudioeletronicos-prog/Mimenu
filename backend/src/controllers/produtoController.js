@@ -50,8 +50,8 @@ async function criar(req, res) {
     const resultado = await query(
       `INSERT INTO produtos
         (estabelecimento_id, categoria_id, codigo, nome, descricao, preco, preco_promocional, foto_url, ordem, estoque,
-         controla_estoque, estoque_minimo, custo_compra, fornecedor_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *`,
+         controla_estoque, estoque_minimo, custo_compra, fornecedor_id, disponivel)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
       [
         req.estabelecimentoId,
         categoria_id || null,
@@ -66,7 +66,10 @@ async function criar(req, res) {
         controlaEstoqueFinal,
         estoque_minimo !== undefined && estoque_minimo !== '' ? parseInt(estoque_minimo, 10) : 0,
         custo_compra !== undefined && custo_compra !== '' ? parseFloat(custo_compra) : null,
-        fornecedor_id || null
+        fornecedor_id || null,
+        // Regra absoluta: produto esgotado (controla estoque e tem 0) nunca
+        // nasce ativo -- o lojista precisa incluir estoque primeiro.
+        !(controlaEstoqueFinal && (estoqueFinal || 0) <= 0)
       ]
     );
 
@@ -86,7 +89,7 @@ async function atualizar(req, res) {
     } = req.body;
 
     const verificacao = await query(
-      'SELECT id, foto_url, estoque, controla_estoque, estoque_minimo, custo_compra, fornecedor_id FROM produtos WHERE id = $1 AND estabelecimento_id = $2',
+      'SELECT id, foto_url, estoque, controla_estoque, estoque_minimo, custo_compra, fornecedor_id, disponivel FROM produtos WHERE id = $1 AND estabelecimento_id = $2',
       [id, req.estabelecimentoId]
     );
     if (verificacao.rows.length === 0) {
@@ -98,6 +101,19 @@ async function atualizar(req, res) {
     if (req.file) {
       fotoUrl = await uploadImagem(req.file.buffer, req.file.mimetype, 'produtos');
     }
+
+    // REGRA ABSOLUTA: produto esgotado (controla estoque e tem 0) nao pode
+    // ser ativado -- nem na loja, nem no balcao, nem no app do garcom. Quem
+    // tenta ativar recebe o aviso; se so editou outros dados, ele e mantido
+    // desativado.
+    const controlaFinal = controla_estoque !== undefined ? (controla_estoque === true || controla_estoque === 'true') : produtoAtual.controla_estoque;
+    const estoqueNovo = estoque !== undefined ? (estoque !== '' ? parseInt(estoque, 10) : null) : produtoAtual.estoque;
+    const esgotadoFinal = !!controlaFinal && (Number(estoqueNovo) || 0) <= 0;
+    const quisAtivar = disponivel === true || disponivel === 'true';
+    if (esgotadoFinal && quisAtivar) {
+      return res.status(400).json({ erro: 'Produto esgotado: inclua estoque no Controle de Estoque antes de ativar.' });
+    }
+    const disponivelFinal = esgotadoFinal ? false : disponivel;
 
     const resultado = await query(
       `UPDATE produtos SET
@@ -120,7 +136,7 @@ async function atualizar(req, res) {
         categoria_id, codigo, nome, descricao,
         preco !== undefined ? parseFloat(preco) : undefined,
         preco_promocional !== undefined ? (preco_promocional ? parseFloat(preco_promocional) : null) : produtoAtual.preco_promocional,
-        fotoUrl, ordem, disponivel,
+        fotoUrl, ordem, disponivelFinal,
         estoque !== undefined ? (estoque !== '' ? parseInt(estoque, 10) : null) : produtoAtual.estoque,
         controla_estoque !== undefined ? (controla_estoque === true || controla_estoque === 'true') : produtoAtual.controla_estoque,
         estoque_minimo !== undefined ? (estoque_minimo !== '' ? parseInt(estoque_minimo, 10) : 0) : produtoAtual.estoque_minimo,
