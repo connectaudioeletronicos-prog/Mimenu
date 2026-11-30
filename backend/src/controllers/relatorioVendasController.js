@@ -21,7 +21,7 @@ async function vendasPorPeriodo(req, res) {
     const resultado = await query(
       `SELECT DATE(criado_em) AS dia, SUM(total) AS total
        FROM pedidos
-       WHERE estabelecimento_id = $1 AND status_pedido != 'cancelado' AND criado_em BETWEEN $2 AND $3
+       WHERE estabelecimento_id = $1 AND status_pedido NOT IN ('cancelado', 'aguardando_pagamento') AND criado_em BETWEEN $2 AND $3
        GROUP BY DATE(criado_em)
        ORDER BY dia ASC`,
       [req.estabelecimentoId, inicio, fim]
@@ -39,7 +39,7 @@ async function vendasPorCanal(req, res) {
     const resultado = await query(
       `SELECT COALESCE(canal_venda, 'delivery') AS canal, SUM(total) AS total, COUNT(*) AS pedidos
        FROM pedidos
-       WHERE estabelecimento_id = $1 AND status_pedido != 'cancelado' AND criado_em BETWEEN $2 AND $3
+       WHERE estabelecimento_id = $1 AND status_pedido NOT IN ('cancelado', 'aguardando_pagamento') AND criado_em BETWEEN $2 AND $3
        GROUP BY canal_venda`,
       [req.estabelecimentoId, inicio, fim]
     );
@@ -64,7 +64,7 @@ async function vendasPorProduto(req, res) {
          SUM((item->>'quantidade')::int) AS quantidade_vendida,
          SUM((item->>'quantidade')::int * COALESCE((item->>'preco_unitario')::numeric, (item->>'preco')::numeric, 0)) AS valor_vendido
        FROM pedidos p, jsonb_array_elements(p.itens) AS item
-       WHERE p.estabelecimento_id = $1 AND p.status_pedido != 'cancelado' AND p.criado_em BETWEEN $2 AND $3
+       WHERE p.estabelecimento_id = $1 AND p.status_pedido NOT IN ('cancelado', 'aguardando_pagamento') AND p.criado_em BETWEEN $2 AND $3
        GROUP BY produto_id, nome
        ORDER BY quantidade_vendida DESC`,
       [req.estabelecimentoId, inicio, fim]
@@ -85,7 +85,7 @@ async function lucroPorProduto(req, res) {
          item->>'nome' AS nome,
          SUM((item->>'quantidade')::int) AS quantidade_vendida
        FROM pedidos p, jsonb_array_elements(p.itens) AS item
-       WHERE p.estabelecimento_id = $1 AND p.status_pedido != 'cancelado' AND p.criado_em BETWEEN $2 AND $3
+       WHERE p.estabelecimento_id = $1 AND p.status_pedido NOT IN ('cancelado', 'aguardando_pagamento') AND p.criado_em BETWEEN $2 AND $3
        GROUP BY produto_id, nome
        ORDER BY quantidade_vendida DESC`,
       [req.estabelecimentoId, inicio, fim]
