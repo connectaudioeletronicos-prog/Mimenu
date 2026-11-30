@@ -4,6 +4,19 @@ const { resolverIntervalo } = require('../utils/periodo');
 const { proximoNumero } = require('../utils/numeracao');
 const pagamentos = require('../utils/pagamentos');
 
+const { mensagemSemEstoque } = require('../utils/estoque');
+
+// REGRA: o app do garcom (comanda) e o UNICO caminho que manda pedido pra
+// cozinha sem pagamento antes (a mesa paga no fechamento). Por isso so
+// funciona se o proprietario ativou "Atendimento em mesa" em Configuracoes
+// (protegido pela senha dele). Fechar uma comanda que ja esta aberta
+// continua liberado mesmo com a opcao desligada.
+async function atendimentoMesaBloqueado(estabelecimentoId) {
+  const r = await query('SELECT atendimento_mesa_ativo FROM estabelecimentos WHERE id = $1', [estabelecimentoId]);
+  if (r.rows.length > 0 && r.rows[0].atendimento_mesa_ativo) return null;
+  return 'O atendimento em mesa (app do garcom) esta desativado. O proprietario precisa ativar em Configuracoes do painel.';
+}
+
 const FORMAS_PAGAMENTO_VALIDAS = ['dinheiro', 'pix', 'cartao_credito', 'cartao_debito'];
 
 // ===================================================================
@@ -55,6 +68,8 @@ function garantirPodeEditarComanda(comanda, req) {
 async function abrir(req, res) {
   try {
     const { mesa_cliente, observacao } = req.body;
+    const bloqueioMesa = await atendimentoMesaBloqueado(req.estabelecimentoId);
+    if (bloqueioMesa) return res.status(403).json({ erro: bloqueioMesa });
     if (!mesa_cliente || !mesa_cliente.trim()) {
       return res.status(400).json({ erro: 'Informe a mesa ou o nome do cliente para abrir a comanda.' });
     }
@@ -209,6 +224,9 @@ async function adicionarItens(req, res) {
       return res.status(400).json({ erro: 'Adicione pelo menos um item.' });
     }
 
+    const bloqueioMesa = await atendimentoMesaBloqueado(req.estabelecimentoId);
+    if (bloqueioMesa) return res.status(403).json({ erro: bloqueioMesa });
+
     const comandaRes = await query('SELECT * FROM comandas WHERE id = $1 AND estabelecimento_id = $2', [id, req.estabelecimentoId]);
     if (comandaRes.rows.length === 0) return res.status(404).json({ erro: 'Comanda nao encontrada.' });
     const comanda = comandaRes.rows[0];
@@ -224,12 +242,14 @@ async function adicionarItens(req, res) {
         return res.status(400).json({ erro: 'Item de pedido invalido.' });
       }
       const prodRes = await query(
-        'SELECT id, nome, preco, preco_promocional, disponivel FROM produtos WHERE id = $1 AND estabelecimento_id = $2',
+        'SELECT id, nome, preco, preco_promocional, disponivel, controla_estoque, estoque FROM produtos WHERE id = $1 AND estabelecimento_id = $2',
         [item.produto_id, req.estabelecimentoId]
       );
       if (prodRes.rows.length === 0) return res.status(400).json({ erro: `Produto nao encontrado: ${item.produto_id}` });
       const produto = prodRes.rows[0];
       if (!produto.disponivel) return res.status(400).json({ erro: `Produto indisponivel: ${produto.nome}` });
+      const erroEstoque = mensagemSemEstoque(produto, quantidade);
+      if (erroEstoque) return res.status(400).json({ erro: erroEstoque });
       const preco = produto.preco_promocional && parseFloat(produto.preco_promocional) < parseFloat(produto.preco)
         ? parseFloat(produto.preco_promocional) : parseFloat(produto.preco);
       subtotalRodada += preco * quantidade;
