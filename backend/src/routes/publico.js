@@ -18,6 +18,7 @@ const limitadorPedidos = rateLimit({
 router.get('/:slug', estabelecimentoController.buscarPorSlug);
 router.get('/:slug/contato', estabelecimentoController.buscarContatoPublico);
 router.post('/:slug/pedidos', limitadorPedidos, pedidoController.criarPedido);
+router.post('/:slug/pedidos/:id/cancelar-pagamento', limitadorPedidos, pedidoController.cancelarPagamentoPublico);
 router.get('/:slug/pedidos/:id/status', pedidoController.consultarStatusPedido);
 router.get('/:slug/pedidos/cliente/:telefone', pedidoController.listarPedidosCliente);
 router.put('/:slug/pedidos/:id/avaliar-entregador', pedidoController.avaliarEntregador);
