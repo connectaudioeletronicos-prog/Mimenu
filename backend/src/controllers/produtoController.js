@@ -4,6 +4,17 @@
 const { query } = require('../config/database');
 const { uploadImagem } = require('../utils/storage');
 
+// Foto vinda da busca por codigo de barras: so' aceita estes servidores
+function fotoExternaValida(url) {
+  try {
+    const u = new URL(url);
+    const permitidos = ['cdn-cosmos.bluesoft.com.br', 'images.openfoodfacts.org'];
+    return u.protocol === 'https:' && permitidos.includes(u.hostname) ? u.href : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 async function listar(req, res) {
   try {
     const resultado = await query(
@@ -35,7 +46,7 @@ async function criar(req, res) {
       return res.status(400).json({ erro: 'O preco informado e invalido.' });
     }
 
-    let fotoUrl = null;
+    let fotoUrl = fotoExternaValida(req.body.foto_url_externa);
     if (req.file) {
       fotoUrl = await uploadImagem(req.file.buffer, req.file.mimetype, 'produtos');
     }
@@ -97,7 +108,7 @@ async function atualizar(req, res) {
     }
     const produtoAtual = verificacao.rows[0];
 
-    let fotoUrl = produtoAtual.foto_url;
+    let fotoUrl = produtoAtual.foto_url || fotoExternaValida(req.body.foto_url_externa);
     if (req.file) {
       fotoUrl = await uploadImagem(req.file.buffer, req.file.mimetype, 'produtos');
     }
@@ -181,54 +192,94 @@ async function excluir(req, res) {
 // nunca deve ir pro frontend, que e' hospedado publico no GitHub Pages.
 // Plano gratuito do Cosmos: ate 25 consultas por dia.
 // ===================================================================
-async function consultarCodigoBarras(req, res) {
+// Cache em memoria: evita gastar outra consulta com o mesmo codigo.
+// E' zerado quando o servidor reinicia.
+const CACHE_CODIGOS = new Map();
+
+async function buscarNoCosmos(codigo) {
+  if (!process.env.COSMOS_API_TOKEN) return { falha: 'sem_token' };
   try {
-    const { codigo } = req.params;
-    const codigoLimpo = (codigo || '').replace(/\D/g, '');
-
-    if (!codigoLimpo || codigoLimpo.length < 8) {
-      return res.status(400).json({ erro: 'Codigo de barras invalido.' });
+    const resposta = await fetch(`https://cosmos.bluesoft.com.br/api/gtins/${codigo}.json`, {
+      headers: {
+        'X-Cosmos-Token': process.env.COSMOS_API_TOKEN,
+        'User-Agent': process.env.COSMOS_USER_AGENT || 'Cosmos-API-Request'
+      },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (resposta.status === 404) return {};
+    if (!resposta.ok) {
+      const detalhe = (await resposta.text()).slice(0, 300);
+      console.error('Cosmos respondeu com erro:', resposta.status, detalhe);
+      return { falha: resposta.status === 429 ? 'limite' : 'erro' };
     }
-
-    if (!process.env.COSMOS_API_TOKEN) {
-      return res.status(200).json({ encontrado: false });
-    }
-
-    const respostaCosmos = await fetch(
-      `https://api.cosmos.bluesoft.com.br/gtins/${encodeURIComponent(codigoLimpo)}.json`,
-      { headers: { 'X-Cosmos-Token': process.env.COSMOS_API_TOKEN } }
-    );
-
-    if (respostaCosmos.status === 404) {
-      return res.status(200).json({ encontrado: false });
-    }
-    if (!respostaCosmos.ok) {
-      console.error('Cosmos respondeu com erro:', respostaCosmos.status);
-      return res.status(200).json({ encontrado: false });
-    }
-
-    const dados = await respostaCosmos.json();
-
-    let conteudoEmbalagem = null;
-    if (dados.net_weight) {
-      const gramas = Number(dados.net_weight);
-      conteudoEmbalagem = gramas >= 1000
+    const dados = await resposta.json();
+    const gramas = Number(dados.net_weight);
+    let conteudo = null;
+    if (gramas) {
+      conteudo = gramas >= 1000
         ? `${(gramas / 1000).toFixed(gramas % 1000 === 0 ? 0 : 2)} kg`
         : `${gramas} g`;
     }
-
-    res.status(200).json({
-      encontrado: true,
-      nome: dados.description || null,
-      preco_sugerido: dados.avg_price || dados.price || null,
-      marca: dados.brand?.name || null,
-      conteudo_embalagem: conteudoEmbalagem,
-      foto_url: dados.thumbnail || null
-    });
+    return {
+      produto: {
+        nome: dados.description || null,
+        preco_sugerido: dados.avg_price || null,
+        marca: dados.brand?.name || null,
+        conteudo_embalagem: conteudo,
+        foto_url: dados.thumbnail || null
+      }
+    };
   } catch (error) {
     console.error('Erro ao consultar Cosmos:', error);
-    res.status(200).json({ encontrado: false });
+    return { falha: 'erro' };
   }
+}
+
+// Reserva gratuita (alimentos e bebidas). Nao informa preco.
+async function buscarNoOpenFoodFacts(codigo) {
+  try {
+    const resposta = await fetch(
+      `https://world.openfoodfacts.org/api/v2/product/${codigo}.json?fields=product_name,product_name_pt,brands,quantity,image_url`,
+      { headers: { 'User-Agent': 'MiMenu/1.0 (https://palatos.com.br)' }, signal: AbortSignal.timeout(8000) }
+    );
+    if (!resposta.ok) return null;
+    const dados = await resposta.json();
+    const p = dados.product;
+    const nome = p && (p.product_name_pt || p.product_name);
+    if (!nome) return null;
+    return {
+      nome,
+      preco_sugerido: null,
+      marca: p.brands || null,
+      conteudo_embalagem: p.quantity || null,
+      foto_url: p.image_url || null
+    };
+  } catch (error) {
+    console.error('Erro ao consultar Open Food Facts:', error);
+    return null;
+  }
+}
+
+async function consultarCodigoBarras(req, res) {
+  const codigo = (req.params.codigo || '').replace(/\D/g, '');
+  if (codigo.length < 8 || codigo.length > 14) {
+    return res.status(400).json({ erro: 'Codigo de barras invalido.' });
+  }
+
+  if (CACHE_CODIGOS.has(codigo)) return res.json(CACHE_CODIGOS.get(codigo));
+
+  const cosmos = await buscarNoCosmos(codigo);
+  const produto = cosmos.produto || await buscarNoOpenFoodFacts(codigo);
+  const resultado = produto
+    ? { encontrado: true, ...produto }
+    : { encontrado: false };
+
+  if (cosmos.falha === 'limite') resultado.aviso = 'Cosmos recusou a consulta por excesso de uso (429).';
+  else if (cosmos.falha === 'erro') resultado.aviso = 'Falha ao consultar o Cosmos.';
+  else if (cosmos.falha === 'sem_token') resultado.aviso = 'Token do Cosmos nao configurado no servidor.';
+
+  if (cosmos.produto) CACHE_CODIGOS.set(codigo, resultado);
+  res.json(resultado);
 }
 
 module.exports = { listar, criar, atualizar, excluir, consultarCodigoBarras };
